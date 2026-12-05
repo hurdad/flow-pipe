@@ -34,6 +34,9 @@ updates:
       - /runtime/docker
     schedule:
       interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
 
   # tools/k3s-compose.yaml (e2e cluster image). The image sits inside a
   # ${K3S_IMAGE:-...} default; if Dependabot cannot parse that it proposes
@@ -42,10 +45,7 @@ updates:
     directory: /tools
     schedule:
       interval: weekly
+    groups:
+      compose-images:
+        patterns: ["*"]
 
-  # Helm chart: chart dependencies (none today) and the tag+digest pinned
-  # etcd/busybox images in values.yaml.
-  - package-ecosystem: helm
-    directory: /deploy/helm/flow-pipe
-    schedule:
-      interval: weekly
