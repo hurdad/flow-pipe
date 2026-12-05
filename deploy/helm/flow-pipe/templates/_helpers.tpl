@@ -13,7 +13,7 @@ Namespace the controller creates flow workloads in. Defaults to the
 control-plane namespace (the pre-runtime.namespace behaviour).
 */}}
 {{- define "flowpipe.runtimeNamespace" -}}
-{{- default (include "flowpipe.namespace" .) .Values.runtime.namespace -}}
+{{- default (include "flowpipe.namespace" .) (dig "namespace" "" (.Values.runtime | default dict)) -}}
 {{- end }}
 
 {{- define "flowpipe.runtimeNamespaceSeparate" -}}
@@ -88,10 +88,11 @@ IfNotPresent
 {{- end }}
 
 {{- define "flowpipe.apiServiceAccountName" -}}
-{{- if .Values.api.serviceAccount.create -}}
-{{- default "flow-pipe-api" .Values.api.serviceAccount.name -}}
+{{- $sa := .Values.api.serviceAccount | default dict -}}
+{{- if dig "create" true $sa -}}
+{{- default "flow-pipe-api" (dig "name" "" $sa) -}}
 {{- else -}}
-{{- default "default" .Values.api.serviceAccount.name -}}
+{{- default "default" (dig "name" "" $sa) -}}
 {{- end -}}
 {{- end }}
 
@@ -101,4 +102,70 @@ wins over secretName (which the chart creates when createSecret is true).
 */}}
 {{- define "flowpipe.apiAuthSecretName" -}}
 {{- default .Values.api.auth.secretName .Values.api.auth.existingSecret -}}
+{{- end }}
+
+{{/*
+Labels. Pod templates carry the legacy "app" label (the Deployment and
+StatefulSet .spec.selector use it and are immutable) plus the
+app.kubernetes.io/* selector labels, which Services, NetworkPolicies and
+PDBs select on. The controller refuses app.kubernetes.io/* labels from flow
+specs, so runtime pods cannot impersonate a control-plane component.
+  include "flowpipe.selectorLabels" (dict "root" $ "component" "api")
+*/}}
+{{- define "flowpipe.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "flowpipe.name" .root }}
+app.kubernetes.io/instance: {{ .root.Release.Name }}
+app.kubernetes.io/component: {{ .component }}
+{{- end }}
+
+{{- define "flowpipe.labels" -}}
+{{ include "flowpipe.selectorLabels" . }}
+app.kubernetes.io/part-of: flow-pipe
+app.kubernetes.io/managed-by: {{ .root.Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .root.Chart.Name .root.Chart.Version | replace "+" "_" }}
+{{- end }}
+
+{{/*
+Pod-level and container-level securityContext with the chart's hardened
+defaults when the value is missing (helm upgrade --reuse-values from a
+release whose stored values predate these keys).
+*/}}
+{{- define "flowpipe.podSecurityContext" -}}
+{{- if . -}}
+{{- toYaml . -}}
+{{- else -}}
+runAsNonRoot: true
+runAsUser: 65532
+runAsGroup: 65532
+fsGroup: 65532
+seccompProfile:
+  type: RuntimeDefault
+{{- end -}}
+{{- end }}
+
+{{- define "flowpipe.securityContext" -}}
+{{- if . -}}
+{{- toYaml . -}}
+{{- else -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: ["ALL"]
+{{- end -}}
+{{- end }}
+
+{{/*
+Probe timing fields from a values map (missing map = Kubernetes defaults).
+*/}}
+{{- define "flowpipe.probeTiming" -}}
+{{- $p := . | default dict -}}
+{{- $out := dict -}}
+{{- range $k := list "initialDelaySeconds" "periodSeconds" "timeoutSeconds" "successThreshold" "failureThreshold" }}
+{{- if hasKey $p $k }}
+{{- $_ := set $out $k (int (index $p $k)) }}
+{{- end }}
+{{- end }}
+{{- if $out }}
+{{- toYaml $out }}
+{{- end }}
 {{- end }}

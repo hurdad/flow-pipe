@@ -1,0 +1,108 @@
+{{- $backup := .Values.etcd.backup | default dict }}
+{{- if and .Values.etcd.enabled (dig "enabled" false $backup) }}
+{{- $storage := dig "storage" dict $backup }}
+{{- $retention := dig "retention" 14 $backup | int }}
+{{- if lt $retention 1 }}
+{{- fail "etcd.backup.retention must be at least 1" }}
+{{- end }}
+# -------------------------------
+# Etcd backup volume (kept on helm uninstall)
+# -------------------------------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: flow-pipe-etcd-backup
+  namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd-backup") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ dig "size" "10Gi" $storage }}
+  {{- with (dig "storageClassName" "" $storage) }}
+  storageClassName: {{ . }}
+  {{- end }}
+
+---
+# -------------------------------
+# Etcd backup CronJob: etcdctl snapshot save, then keep the newest
+# etcd.backup.retention snapshots. Restore: docs/deployment.md.
+# -------------------------------
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: flow-pipe-etcd-backup
+  namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd-backup") | nindent 4 }}
+spec:
+  schedule: {{ dig "schedule" "0 */6 * * *" $backup | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd-backup") | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            {{- include "flowpipe.podSecurityContext" .Values.etcd.podSecurityContext | nindent 12 }}
+          # The etcd image has no shell, so etcdctl writes a fixed name and a
+          # busybox container timestamps it and prunes old snapshots.
+          initContainers:
+            - name: snapshot
+              image: {{ .Values.etcd.image }}
+              imagePullPolicy: {{ .Values.etcd.imagePullPolicy | default "IfNotPresent" }}
+              command:
+                - etcdctl
+                - --endpoints=http://flow-pipe-etcd:{{ .Values.etcd.port }}
+                - --dial-timeout=10s
+                - --command-timeout=5m
+                - snapshot
+                - save
+                - /backup/.incoming.db
+              securityContext:
+                {{- include "flowpipe.securityContext" .Values.etcd.securityContext | nindent 16 }}
+              {{- with (dig "resources" dict $backup) }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          containers:
+            - name: rotate
+              image: {{ dig "image" "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec" $backup }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -ec
+                - |
+                  ts=$(date -u +%Y%m%dT%H%M%SZ)
+                  mv /backup/.incoming.db "/backup/etcd-snapshot-${ts}.db"
+                  ls -1 /backup/etcd-snapshot-*.db | sort -r | tail -n +{{ add1 $retention }} | xargs -r rm -f
+                  ls -l /backup
+              securityContext:
+                {{- include "flowpipe.securityContext" .Values.etcd.securityContext | nindent 16 }}
+              {{- with (dig "resources" dict $backup) }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: flow-pipe-etcd-backup
+{{- end }}

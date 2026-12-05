@@ -2,5 +2,10 @@ apiVersion: v2
 name: flow-pipe
 description: Kubernetes-native pipeline runtime (controller + API)
 type: application
-version: 0.3.3
+version: 0.4.0
+# Release process: bump appVersion (and version) to X.Y.Z in the commit that
+# is tagged vX.Y.Z. The image workflows publish X.Y.Z (api, controller, cli)
+# and X.Y.Z-ubuntu26.04 (runtime) for that tag, and helm-package.yaml fails a
+# vX.Y.Z build whose appVersion is not X.Y.Z. Image tags default to "main"
+# (values.yaml) until a release exists; tag: "" selects appVersion.
 appVersion: "0.1.0"

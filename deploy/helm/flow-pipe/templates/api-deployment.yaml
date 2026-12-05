@@ -1,11 +1,19 @@
 {{- if .Values.api.enabled }}
 apiVersion: apps/v1
 kind: Deployment
+{{- $auth := .Values.api.auth | default dict }}
+{{- $tls := .Values.api.tls | default dict }}
+{{- $probes := .Values.api.probes | default dict }}
+{{- $probeScheme := ternary "HTTPS" "HTTP" (dig "enabled" false $tls) }}
 metadata:
   name: flow-pipe-api
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "api") | nindent 4 }}
 spec:
   replicas: {{ .Values.api.replicas }}
+  # Immutable: keep the original selector. Services, NetworkPolicies and
+  # PDBs select on the app.kubernetes.io/* labels below.
   selector:
     matchLabels:
       app: flow-pipe-api
@@ -13,24 +21,50 @@ spec:
     metadata:
       labels:
         app: flow-pipe-api
+        {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "api") | nindent 8 }}
     spec:
       serviceAccountName: {{ include "flowpipe.apiServiceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.api.serviceAccount.automountServiceAccountToken }}
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" false (.Values.api.serviceAccount | default dict) }}
       securityContext:
-        {{- toYaml .Values.api.podSecurityContext | nindent 8 }}
+        {{- include "flowpipe.podSecurityContext" .Values.api.podSecurityContext | nindent 8 }}
       containers:
         - name: flow-api
           image: {{ include "flowpipe.image" (dict "image" .Values.api.image "root" $) }}
           imagePullPolicy: {{ include "flowpipe.imagePullPolicy" (dict "image" .Values.api.image "legacy" .Values.api.imagePullPolicy "root" $) }}
           securityContext:
-            {{- toYaml .Values.api.securityContext | nindent 12 }}
+            {{- include "flowpipe.securityContext" .Values.api.securityContext | nindent 12 }}
+          {{- with .Values.api.resources }}
           resources:
-            {{- toYaml .Values.api.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: grpc
               containerPort: {{ .Values.api.grpcPort }}
             - name: http
               containerPort: {{ .Values.api.httpPort }}
+          {{- if dig "enabled" true $probes }}
+          # /healthz and /readyz are unauthenticated.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ $probeScheme }}
+            {{- include "flowpipe.probeTiming" (dig "liveness" dict $probes) | nindent 12 }}
+          # grpc.health.v1 reports NOT_SERVING while etcd is unreachable, so
+          # it is only ever a readiness check (as liveness it would restart
+          # the API during etcd blips).
+          readinessProbe:
+            {{- if and (dig "grpc" "enabled" false $probes) (not (dig "enabled" false $tls)) }}
+            grpc:
+              port: {{ .Values.api.grpcPort }}
+            {{- else }}
+            httpGet:
+              path: /readyz
+              port: http
+              scheme: {{ $probeScheme }}
+            {{- end }}
+            {{- include "flowpipe.probeTiming" (dig "readiness" dict $probes) | nindent 12 }}
+          {{- end }}
           env:
             # -------------------------------------------------
             # API listen addresses
@@ -45,14 +79,26 @@ spec:
             # API auth
             # -------------------------------------------------
             - name: FLOW_AUTH_ENABLED
-              value: {{ .Values.api.auth.enabled | quote }}
-            {{- if .Values.api.auth.enabled }}
+              value: {{ dig "enabled" false $auth | quote }}
+            {{- if dig "enabled" false $auth }}
+            {{- if dig "mountAsFile" true $auth }}
+            # The key file may hold several keys (one per line or
+            # comma-separated, # comments) for rotation.
+            - name: FLOW_API_KEY_FILE
+              value: {{ printf "%s/%s" (dig "mountPath" "/etc/flow-pipe/auth" $auth) (dig "secretKey" "api-key" $auth) | quote }}
+            {{- else }}
+            # May be a comma-separated list (key rotation).
             - name: FLOW_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "flowpipe.apiAuthSecretName" . | quote }}
-                  key: {{ .Values.api.auth.secretKey | quote }}
+                  key: {{ dig "secretKey" "api-key" $auth | quote }}
             {{- end }}
+            {{- end }}
+
+            # Stored versions kept per flow.
+            - name: FLOW_API_MAX_FLOW_VERSIONS
+              value: {{ dig "maxFlowVersions" 50 .Values.api | int | quote }}
 
             # -------------------------------------------------
             # HTTP TLS
@@ -102,6 +148,11 @@ spec:
               mountPath: {{ .Values.api.tls.mountPath | quote }}
               readOnly: true
           {{- end }}
+          {{- if and (dig "enabled" false $auth) (dig "mountAsFile" true $auth) }}
+            - name: api-auth
+              mountPath: {{ dig "mountPath" "/etc/flow-pipe/auth" $auth | quote }}
+              readOnly: true
+          {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -110,5 +161,13 @@ spec:
         - name: api-tls
           secret:
             secretName: {{ .Values.api.tls.secretName | quote }}
+      {{- end }}
+      {{- if and (dig "enabled" false $auth) (dig "mountAsFile" true $auth) }}
+        - name: api-auth
+          secret:
+            secretName: {{ include "flowpipe.apiAuthSecretName" . | quote }}
+            items:
+              - key: {{ dig "secretKey" "api-key" $auth | quote }}
+                path: {{ dig "secretKey" "api-key" $auth | quote }}
       {{- end }}
 {{- end }}

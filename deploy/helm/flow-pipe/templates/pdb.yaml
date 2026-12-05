@@ -1,0 +1,30 @@
+{{- /*
+Optional PodDisruptionBudgets (pdb.enabled). They select the
+app.kubernetes.io/* pod labels, like the Services.
+*/ -}}
+{{- $pdb := .Values.pdb | default dict }}
+{{- if dig "enabled" false $pdb }}
+{{- $components := list (dict "name" "controller" "enabled" true) (dict "name" "api" "enabled" .Values.api.enabled) (dict "name" "etcd" "enabled" .Values.etcd.enabled) }}
+{{- range $c := $components }}
+{{- if $c.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: flow-pipe-{{ $c.name }}
+  namespace: {{ include "flowpipe.namespace" $ }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" $c.name) | nindent 4 }}
+spec:
+  {{- $cfg := dig $c.name dict $pdb }}
+  {{- if hasKey $cfg "minAvailable" }}
+  minAvailable: {{ $cfg.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ dig "maxUnavailable" 1 $cfg }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "flowpipe.selectorLabels" (dict "root" $ "component" $c.name) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

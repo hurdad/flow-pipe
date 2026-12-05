@@ -4,15 +4,16 @@ kind: Namespace
 metadata:
   name: {{ .Values.namespace.name }}
 {{- end }}
-{{- if and .Values.runtime.createNamespace (include "flowpipe.runtimeNamespaceSeparate" .) }}
+{{- $runtime := .Values.runtime | default dict }}
+{{- if and (dig "createNamespace" false $runtime) (include "flowpipe.runtimeNamespaceSeparate" .) }}
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
   name: {{ include "flowpipe.runtimeNamespace" . }}
   labels:
-    pod-security.kubernetes.io/enforce: {{ .Values.runtime.podSecurityStandard | quote }}
+    pod-security.kubernetes.io/enforce: {{ (dig "podSecurityStandard" "restricted" $runtime) | quote }}
     pod-security.kubernetes.io/enforce-version: latest
-    pod-security.kubernetes.io/warn: {{ .Values.runtime.podSecurityStandard | quote }}
-    pod-security.kubernetes.io/audit: {{ .Values.runtime.podSecurityStandard | quote }}
+    pod-security.kubernetes.io/warn: {{ (dig "podSecurityStandard" "restricted" $runtime) | quote }}
+    pod-security.kubernetes.io/audit: {{ (dig "podSecurityStandard" "restricted" $runtime) | quote }}
 {{- end }}

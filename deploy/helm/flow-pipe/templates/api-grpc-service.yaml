@@ -1,9 +1,11 @@
-{{- if and .Values.api.enabled .Values.api.grpcService.enabled }}
+{{- if and .Values.api.enabled (dig "enabled" false (.Values.api.grpcService | default dict)) }}
 apiVersion: v1
 kind: Service
 metadata:
   name: flow-pipe-api-grpc
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "api") | nindent 4 }}
   {{- with .Values.api.grpcService.annotations }}
   annotations:
   {{ toYaml . | nindent 4 }}
@@ -11,7 +13,7 @@ metadata:
 spec:
   type: {{ .Values.api.grpcService.type | default "ClusterIP" }}
   selector:
-    app: flow-pipe-api
+    {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "api") | nindent 4 }}
   ports:
     - name: grpc
       port: {{ .Values.api.grpcPort }}

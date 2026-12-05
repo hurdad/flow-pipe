@@ -1,10 +1,16 @@
+{{- $healthPort := .Values.controller.healthPort | default 8081 | int }}
+{{- $probes := .Values.controller.probes | default dict }}
+{{- $policy := .Values.controller.runtimePolicy | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: flow-pipe-controller
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "controller") | nindent 4 }}
 spec:
   replicas: {{ .Values.controller.replicas }}
+  # Immutable: keep the original selector (see api-deployment.yaml).
   selector:
     matchLabels:
       app: flow-pipe-controller
@@ -12,17 +18,35 @@ spec:
     metadata:
       labels:
         app: flow-pipe-controller
+        {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "controller") | nindent 8 }}
     spec:
       serviceAccountName: flow-pipe-controller
       securityContext:
-        {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
+        {{- include "flowpipe.podSecurityContext" .Values.controller.podSecurityContext | nindent 8 }}
       containers:
         - name: flow-controller
           image: {{ include "flowpipe.image" (dict "image" .Values.controller.image "root" $) }}
           imagePullPolicy: {{ include "flowpipe.imagePullPolicy" (dict "image" .Values.controller.image "legacy" .Values.controller.imagePullPolicy "root" $) }}
           securityContext:
-            {{- toYaml .Values.controller.securityContext | nindent 12 }}
+            {{- include "flowpipe.securityContext" .Values.controller.securityContext | nindent 12 }}
+          ports:
+            - name: health
+              containerPort: {{ $healthPort }}
+          {{- if dig "enabled" true $probes }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            {{- include "flowpipe.probeTiming" (dig "liveness" dict $probes) | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            {{- include "flowpipe.probeTiming" (dig "readiness" dict $probes) | nindent 12 }}
+          {{- end }}
           env:
+            - name: FLOW_CONTROLLER_HEALTH_ADDR
+              value: {{ printf ":%d" $healthPort | quote }}
             - name: FLOW_OBSERVABILITY_ENABLED
               value: {{ .Values.observability.enabled | quote }}
             - name: FLOW_LOG_LEVEL
@@ -46,23 +70,40 @@ spec:
             - name: FLOW_PIPE_RUNTIME_NAMESPACE
               value: {{ include "flowpipe.runtimeNamespace" . | quote }}
             - name: FLOW_CONTROLLER_RESYNC_INTERVAL
-              value: {{ .Values.controller.resyncInterval | quote }}
+              value: {{ .Values.controller.resyncInterval | default "10m" | quote }}
             - name: FLOW_CONTROLLER_RECONCILE_TIMEOUT
-              value: {{ .Values.controller.reconcileTimeout | quote }}
-            {{- with .Values.controller.runtimePolicy }}
+              value: {{ .Values.controller.reconcileTimeout | default "60s" | quote }}
+            # Missing keys (helm upgrade --reuse-values over values that
+            # predate them) fall back to the values.yaml defaults.
             - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES
-              value: {{ .allowedImagePrefixes | default "" | quote }}
+              value: {{ dig "allowedImagePrefixes" "ghcr.io/hurdad/" $policy | quote }}
             - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS
-              value: {{ .allowedServiceAccounts | default "" | quote }}
+              value: {{ dig "allowedServiceAccounts" "" $policy | quote }}
             - name: FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT
-              value: {{ .defaultServiceAccount | default "" | quote }}
+              value: {{ dig "defaultServiceAccount" "" $policy | quote }}
             - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS
-              value: {{ .allowedImagePullSecrets | default "" | quote }}
+              value: {{ dig "allowedImagePullSecrets" "" $policy | quote }}
             - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES
-              value: {{ .allowedRuntimeClasses | default "" | quote }}
+              value: {{ dig "allowedRuntimeClasses" "" $policy | quote }}
+            # Runtime image for specs without kubernetes.image.
+            - name: FLOW_CONTROLLER_RUNTIME_DEFAULT_IMAGE
+              value: {{ dig "defaultImage" "ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04" $policy | quote }}
+            {{- with (dig "reservedLabelKeys" "" $policy) }}
+            - name: FLOW_CONTROLLER_RUNTIME_RESERVED_LABEL_KEYS
+              value: {{ . | quote }}
             {{- end }}
+            {{- with (dig "deniedEnvPrefixes" "" $policy) }}
+            - name: FLOW_CONTROLLER_RUNTIME_DENIED_ENV_PREFIXES
+              value: {{ . | quote }}
+            {{- end }}
+            - name: FLOW_CONTROLLER_RUNTIME_TMP_SIZE_LIMIT
+              value: {{ dig "tmpSizeLimit" "1Gi" $policy | quote }}
+            - name: FLOW_CONTROLLER_RUNTIME_TERMINATION_GRACE_PERIOD
+              value: {{ dig "terminationGracePeriod" "30s" $policy | quote }}
+          {{- with .Values.controller.resources }}
           resources:
-            {{- toYaml .Values.controller.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             # readOnlyRootFilesystem: give the process a writable /tmp.
             - name: tmp

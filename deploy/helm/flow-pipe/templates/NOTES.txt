@@ -1,12 +1,30 @@
-flow-pipe installed.
+{{- $ns := include "flowpipe.namespace" . -}}
+{{- $auth := .Values.api.auth | default dict -}}
+flow-pipe installed in namespace {{ $ns }}.
 
 Controller:
-  No ports are exposed for the controller.
+  kubectl -n {{ $ns }} rollout status deployment/flow-pipe-controller
+  Flows without kubernetes.image run {{ dig "defaultImage" "ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04" (.Values.controller.runtimePolicy | default dict) }}
+  in namespace {{ include "flowpipe.runtimeNamespace" . }}.
+{{- if .Values.api.enabled }}
 
 API:
+  kubectl -n {{ $ns }} rollout status deployment/flow-pipe-api
+
+  gRPC (flowctl):
+    kubectl -n {{ $ns }} port-forward svc/flow-pipe-api {{ .Values.api.grpcPort }}:{{ .Values.api.grpcPort }}
+    flowctl submit flows/noop.yaml --api localhost:{{ .Values.api.grpcPort }}{{ if .Values.api.tls.enabled }} --grpc-tls-enabled --grpc-tls-cert <ca.crt>{{ end }}
+
   HTTP:
-    kubectl port-forward svc/flow-pipe-api {{ .Values.api.httpPort }}
-  gRPC:
-    kubectl port-forward svc/flow-pipe-api {{ .Values.api.grpcPort }}
+    kubectl -n {{ $ns }} port-forward svc/flow-pipe-api {{ .Values.api.httpPort }}:{{ .Values.api.httpPort }}
+    curl {{ if .Values.api.tls.enabled }}-k https{{ else }}http{{ end }}://localhost:{{ .Values.api.httpPort }}/readyz
+{{- if dig "enabled" false $auth }}
+
+  API key auth is enabled. flowctl reads the key from FLOW_API_KEY (or
+  --api-key); the Secret value may hold several comma-separated keys:
+    export FLOW_API_KEY="$(kubectl -n {{ $ns }} get secret {{ include "flowpipe.apiAuthSecretName" . }} \
+      -o jsonpath='{.data.{{ dig "secretKey" "api-key" $auth }}}' | base64 -d | cut -d, -f1)"
+{{- end }}
+{{- end }}
 
 Runtime pods are created dynamically by the controller.

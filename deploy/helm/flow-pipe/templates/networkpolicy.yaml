@@ -1,26 +1,40 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- /*
+Pods are selected by app.kubernetes.io/{name,instance,component}: the
+controller refuses app.kubernetes.io/* labels from flow specs, so a runtime
+pod in this namespace cannot pass itself off as the API or controller.
+*/ -}}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $npApi := dig "api" dict $np }}
+{{- if dig "enabled" true $np }}
 {{- if .Values.etcd.enabled }}
-# etcd has no auth/TLS: only the api and controller may reach its client port.
+# etcd has no auth/TLS: only the api, controller (and backup) pods may reach
+# its client port.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: flow-pipe-etcd
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      app: flow-pipe-etcd
+      {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:
     - from:
         - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "flowpipe.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
             matchExpressions:
-              - key: app
+              - key: app.kubernetes.io/component
                 operator: In
                 values:
-                  - flow-pipe-api
-                  - flow-pipe-controller
+                  - api
+                  - controller
+                  - etcd-backup
       ports:
         - protocol: TCP
           port: {{ .Values.etcd.port }}
@@ -28,41 +42,43 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app: flow-pipe-etcd
+              {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 2380
         - protocol: TCP
           port: {{ .Values.etcd.port }}
     {{- end }}
-    {{- with .Values.networkPolicy.etcd.extraIngress }}
+    {{- with (dig "etcd" "extraIngress" list $np) }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 {{- end }}
-{{- if and .Values.api.enabled .Values.networkPolicy.api.enabled }}
+{{- if and .Values.api.enabled (dig "enabled" false $npApi) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: flow-pipe-api
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "api") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      app: flow-pipe-api
+      {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "api") | nindent 6 }}
   policyTypes:
     - Ingress
   ingress:
     - from:
         # Same-namespace clients (port-forward bypasses NetworkPolicy).
         - podSelector: {}
-        {{- if .Values.networkPolicy.api.ingressControllerNamespace }}
+        {{- with (dig "ingressControllerNamespace" "kube-system" $npApi) }}
         # The ingress controller proxying api.ingress.
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.api.ingressControllerNamespace | quote }}
+              kubernetes.io/metadata.name: {{ . | quote }}
         {{- end }}
-        {{- with .Values.networkPolicy.api.extraFrom }}
+        {{- with (dig "extraFrom" list $npApi) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       ports:

@@ -25,7 +25,7 @@ spec:
             severity: warning
             component: api
           annotations:
-            summary: "Flow API 5xx error rate above {{ .Values.alerting.api.errorRateThreshold | quote }}"
+            summary: "Flow API 5xx error rate above {{ .Values.alerting.api.errorRateThreshold }}"
             description: "The Flow API is returning elevated 5xx responses over the last 10m."
         - alert: FlowPipeApiHighLatency
           expr: |

@@ -4,6 +4,8 @@ kind: Ingress
 metadata:
   name: flow-pipe-api
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "api") | nindent 4 }}
   {{- with .Values.api.ingress.annotations }}
   annotations:
   {{ toYaml . | nindent 4 }}

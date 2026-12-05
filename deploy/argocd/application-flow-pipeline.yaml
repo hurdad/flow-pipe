@@ -15,11 +15,18 @@ spec:
       values: |
         controller:
           image:
-            # Track the main-branch build (pullPolicy resolves to Always).
-            # Drop to use the chart's appVersion once release images exist.
+            # Track the main-branch build (pullPolicy resolves to Always);
+            # also the chart default. Set "" for the chart's appVersion once
+            # release images exist (and runtimePolicy.defaultImage to the
+            # matching X.Y.Z-ubuntu26.04 runtime image).
             tag: main
 
         etcd:
+          # Scheduled snapshots into the PVC flow-pipe-etcd-backup; see
+          # docs/deployment.md (Backup / Restore). Off until a storage class
+          # for it is chosen.
+          # backup:
+          #   enabled: true
           # etcd now runs as uid 65532. Its existing data on the k3s
           # local-path volume was written by root, and kubelet does not apply
           # fsGroup to local-path volumes, so chown it on start. Safe to keep;

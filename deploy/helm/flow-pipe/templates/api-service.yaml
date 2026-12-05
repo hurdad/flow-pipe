@@ -4,10 +4,12 @@ kind: Service
 metadata:
   name: flow-pipe-api
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "api") | nindent 4 }}
 spec:
-  type: {{ .Values.api.httpService.type | default "ClusterIP" }}
+  type: {{ (dig "type" "ClusterIP" (.Values.api.httpService | default dict)) | default "ClusterIP" }}
   selector:
-    app: flow-pipe-api
+    {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "api") | nindent 4 }}
   ports:
     - name: http
       port: {{ .Values.api.httpPort }}

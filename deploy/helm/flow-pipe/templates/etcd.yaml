@@ -1,13 +1,15 @@
 {{- define "flowpipe.etcdVolumePermissions" -}}
-{{- if .Values.etcd.volumePermissions.enabled -}}
+{{- $vp := .Values.etcd.volumePermissions | default dict -}}
+{{- if dig "enabled" false $vp -}}
+{{- $psc := .Values.etcd.podSecurityContext | default dict -}}
 initContainers:
   - name: volume-permissions
-    image: {{ .Values.etcd.volumePermissions.image }}
+    image: {{ dig "image" "busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec" $vp }}
     imagePullPolicy: IfNotPresent
     command:
       - sh
       - -c
-      - chown -R {{ .Values.etcd.podSecurityContext.runAsUser }}:{{ .Values.etcd.podSecurityContext.runAsGroup }} /var/lib/etcd && chmod 0700 /var/lib/etcd
+      - chown -R {{ dig "runAsUser" 65532 $psc | int }}:{{ dig "runAsGroup" 65532 $psc | int }} /var/lib/etcd && chmod 0700 /var/lib/etcd
     securityContext:
       runAsNonRoot: false
       runAsUser: 0
@@ -17,13 +19,65 @@ initContainers:
       capabilities:
         drop: ["ALL"]
         add: ["CHOWN", "FOWNER"]
+    {{- with (dig "resources" dict $vp) }}
     resources:
-      {{- toYaml .Values.etcd.volumePermissions.resources | nindent 6 }}
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     volumeMounts:
       - name: data
         mountPath: /var/lib/etcd
 {{- end -}}
 {{- end -}}
+
+{{- /* etcd flags shared by the single-node and HA variants. */ -}}
+{{- define "flowpipe.etcdTuningArgs" -}}
+{{- $ac := .Values.etcd.autoCompaction | default dict -}}
+- --auto-compaction-mode={{ dig "mode" "periodic" $ac }}
+- --auto-compaction-retention={{ dig "retention" "1h" $ac }}
+- --quota-backend-bytes={{ .Values.etcd.quotaBackendBytes | default 2147483648 | int64 }}
+{{- end -}}
+
+{{- /*
+Probes. Single node: startup and liveness on /livez, readiness on /readyz
+(etcd >= 3.5.12; the chart's image is 3.5.15). An HA member serves HTTP only
+once it has joined a cluster with quorum, and the StatefulSet starts pods one
+at a time (OrderedReady): an HTTP readiness or startup probe would keep the
+first pod unready forever, and an HTTP liveness probe would restart members
+while quorum is lost, delaying recovery. HA members therefore get TCP checks
+on the client port, which is bound at process start.
+*/ -}}
+{{- define "flowpipe.etcdProbes" -}}
+{{- $probes := .Values.etcd.probes | default dict -}}
+{{- if dig "enabled" true $probes -}}
+{{- if dig "ha" "enabled" false (.Values.etcd | default dict) -}}
+livenessProbe:
+  tcpSocket:
+    port: client
+  {{- include "flowpipe.probeTiming" (dig "liveness" dict $probes) | nindent 2 }}
+readinessProbe:
+  tcpSocket:
+    port: client
+  {{- include "flowpipe.probeTiming" (dig "readiness" dict $probes) | nindent 2 }}
+{{- else -}}
+startupProbe:
+  httpGet:
+    path: /livez
+    port: client
+  {{- include "flowpipe.probeTiming" (dig "startup" dict $probes) | nindent 2 }}
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: client
+  {{- include "flowpipe.probeTiming" (dig "liveness" dict $probes) | nindent 2 }}
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: client
+  {{- include "flowpipe.probeTiming" (dig "readiness" dict $probes) | nindent 2 }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- if .Values.etcd.enabled }}
 
 {{- if .Values.etcd.ha.enabled }}
@@ -38,8 +92,15 @@ metadata:
   labels:
     app: flow-pipe-etcd
     flowpipe.etcd.service: headless
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   clusterIP: None
+  # Peers must resolve each other before any of them is ready.
+  publishNotReadyAddresses: true
+  # Peer DNS keeps the legacy app selector: switching it would drop the
+  # records of not-yet-rolled members mid-upgrade. The controller refuses
+  # the "app" label from flow specs, and a pod also needs a matching
+  # hostname/subdomain to get a member's DNS name.
   selector:
     app: flow-pipe-etcd
   ports:
@@ -59,6 +120,8 @@ kind: StatefulSet
 metadata:
   name: flow-pipe-etcd
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   replicas: {{ .Values.etcd.replicas }}
   serviceName: {{ include "flowpipe.etcdHeadlessName" . }}
@@ -69,18 +132,21 @@ spec:
     metadata:
       labels:
         app: flow-pipe-etcd
+        {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 8 }}
     spec:
       securityContext:
-        {{- toYaml .Values.etcd.podSecurityContext | nindent 8 }}
+        {{- include "flowpipe.podSecurityContext" .Values.etcd.podSecurityContext | nindent 8 }}
       {{- include "flowpipe.etcdVolumePermissions" . | nindent 6 }}
       containers:
         - name: etcd
           image: {{ .Values.etcd.image }}
           imagePullPolicy: {{ .Values.etcd.imagePullPolicy | default "IfNotPresent" }}
           securityContext:
-            {{- toYaml .Values.etcd.securityContext | nindent 12 }}
+            {{- include "flowpipe.securityContext" .Values.etcd.securityContext | nindent 12 }}
+          {{- with .Values.etcd.resources }}
           resources:
-            {{- toYaml .Values.etcd.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -97,14 +163,18 @@ spec:
             - --initial-advertise-peer-urls=http://$(POD_NAME).{{ include "flowpipe.etcdHeadlessName" . }}:2380
             - --initial-cluster={{ include "flowpipe.etcdInitialCluster" . }}
             - --initial-cluster-state=new
+            {{- include "flowpipe.etcdTuningArgs" . | nindent 12 }}
           ports:
             - name: client
               containerPort: {{ .Values.etcd.port }}
             - name: peer
               containerPort: 2380
+          {{- include "flowpipe.etcdProbes" . | nindent 10 }}
           volumeMounts:
             - name: data
               mountPath: /var/lib/etcd
+  # Helm never deletes volumeClaimTemplates PVCs, so the data outlives an
+  # uninstall without a resource-policy annotation.
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -130,10 +200,11 @@ metadata:
   labels:
     app: flow-pipe-etcd
     flowpipe.etcd.service: client
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   type: ClusterIP
   selector:
-    app: flow-pipe-etcd
+    {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 4 }}
   ports:
     - name: client
       port: {{ .Values.etcd.port }}
@@ -148,6 +219,13 @@ kind: PersistentVolumeClaim
 metadata:
   name: flow-pipe-etcd-data
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
+  annotations:
+    # All flow specs and schemas live here: keep it on helm uninstall (and
+    # on Argo CD app deletion or prune, which ignore the Helm annotation).
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Delete=false,Prune=false
 spec:
   accessModes:
     - ReadWriteOnce
@@ -167,6 +245,8 @@ kind: Deployment
 metadata:
   name: flow-pipe-etcd
   namespace: {{ include "flowpipe.namespace" . }}
+  labels:
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   replicas: {{ .Values.etcd.replicas }}
   # RWO volume + etcd's data-dir lock: the old pod must stop before the new
@@ -182,26 +262,31 @@ spec:
     metadata:
       labels:
         app: flow-pipe-etcd
+        {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 8 }}
     spec:
       securityContext:
-        {{- toYaml .Values.etcd.podSecurityContext | nindent 8 }}
+        {{- include "flowpipe.podSecurityContext" .Values.etcd.podSecurityContext | nindent 8 }}
       {{- include "flowpipe.etcdVolumePermissions" . | nindent 6 }}
       containers:
         - name: etcd
           image: {{ .Values.etcd.image }}
           imagePullPolicy: {{ .Values.etcd.imagePullPolicy | default "IfNotPresent" }}
           securityContext:
-            {{- toYaml .Values.etcd.securityContext | nindent 12 }}
+            {{- include "flowpipe.securityContext" .Values.etcd.securityContext | nindent 12 }}
+          {{- with .Values.etcd.resources }}
           resources:
-            {{- toYaml .Values.etcd.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - etcd
             - --data-dir=/var/lib/etcd
             - --listen-client-urls=http://0.0.0.0:{{ .Values.etcd.port }}
             - --advertise-client-urls=http://flow-pipe-etcd:{{ .Values.etcd.port }}
+            {{- include "flowpipe.etcdTuningArgs" . | nindent 12 }}
           ports:
             - name: client
               containerPort: {{ .Values.etcd.port }}
+          {{- include "flowpipe.etcdProbes" . | nindent 10 }}
           volumeMounts:
             - name: data
               mountPath: /var/lib/etcd
@@ -222,10 +307,11 @@ metadata:
   labels:
     app: flow-pipe-etcd
     flowpipe.etcd.service: client
+    {{- include "flowpipe.labels" (dict "root" $ "component" "etcd") | nindent 4 }}
 spec:
   type: ClusterIP
   selector:
-    app: flow-pipe-etcd
+    {{- include "flowpipe.selectorLabels" (dict "root" $ "component" "etcd") | nindent 4 }}
   ports:
     - name: client
       port: {{ .Values.etcd.port }}

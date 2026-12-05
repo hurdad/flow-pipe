@@ -49,6 +49,53 @@ etcd:
   # Computed into ETCD_ENDPOINTS
   endpoints:
     - http://flow-pipe-etcd:2379
+  # MVCC history compaction (--auto-compaction-*). Without it every revision
+  # is kept until the backend quota is hit and etcd goes read-only (NOSPACE).
+  autoCompaction:
+    mode: periodic
+    retention: 1h
+  # Backend size limit (--quota-backend-bytes), default 2 GiB. Keep it below
+  # storage.size.
+  quotaBackendBytes: 2147483648
+  # Probes. Single node: startup + liveness on /livez, readiness on /readyz.
+  # HA (StatefulSet): TCP checks on the client port, because a member serves
+  # HTTP only after joining a cluster with quorum and the pods start one at a
+  # time; HTTP probes would deadlock the first install and restart members
+  # while quorum is lost. The startup settings apply to single node only.
+  probes:
+    enabled: true
+    startup:
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 30
+    liveness:
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+  # Scheduled `etcdctl snapshot save` into a PVC (flow-pipe-etcd-backup,
+  # kept on uninstall). See docs/deployment.md for restore.
+  backup:
+    enabled: false
+    schedule: "0 */6 * * *"
+    # Snapshots to keep; older ones are deleted after each run.
+    retention: 14
+    storage:
+      size: 10Gi
+      storageClassName: ""
+    # Shell image that names and prunes snapshots (the etcd image has no
+    # shell). etcdctl itself runs from etcd.image.
+    image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
   resources:
     requests:
       cpu: 100m
@@ -93,9 +140,10 @@ etcd:
 controller:
   image:
     repository: ghcr.io/hurdad/flow-pipe-controller
-    # Defaults to .Chart.AppVersion (images are tagged X.Y.Z on release).
-    # Set to "main" to track the main branch build.
-    tag: ""
+    # "main" tracks the main-branch build (no release images exist yet).
+    # Set to "" to use .Chart.AppVersion: release vX.Y.Z publishes images
+    # tagged X.Y.Z and the chart's appVersion is X.Y.Z (enforced in CI).
+    tag: main
     # Optional sha256 digest; when set the image is pulled by digest.
     digest: ""
     # Empty = Always for mutable branch tags (main, master, develop, latest),
@@ -108,9 +156,43 @@ controller:
   resyncInterval: 10m
   # Per-flow reconcile timeout (FLOW_CONTROLLER_RECONCILE_TIMEOUT).
   reconcileTimeout: 60s
+  # Port of the controller's /healthz and /readyz endpoints
+  # (FLOW_CONTROLLER_HEALTH_ADDR=":<port>").
+  healthPort: 8081
+  probes:
+    enabled: true
+    liveness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
   # What flow specs may ask for in their runtime pods. Comma-separated
   # lists; "*" = any; "" = feature disabled (see each entry).
   runtimePolicy:
+    # Runtime image for flows whose spec has no kubernetes.image
+    # (FLOW_CONTROLLER_RUNTIME_DEFAULT_IMAGE). runtime-images.yaml publishes
+    # <branch>-ubuntu26.04 and, on release vX.Y.Z, X.Y.Z-ubuntu26.04. Must
+    # match allowedImagePrefixes.
+    defaultImage: ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04
+    # Extra pod label keys specs may not set, on top of the built-in ones
+    # (app, flowpipe.io/*, app.kubernetes.io/*). Comma-separated; "" = none
+    # (FLOW_CONTROLLER_RUNTIME_RESERVED_LABEL_KEYS, omitted when empty).
+    reservedLabelKeys: ""
+    # Extra env var name prefixes specs may not set, on top of the built-in
+    # ones. Comma-separated; "" = none
+    # (FLOW_CONTROLLER_RUNTIME_DENIED_ENV_PREFIXES, omitted when empty).
+    deniedEnvPrefixes: ""
+    # sizeLimit of the runtime pods' /tmp emptyDir
+    # (FLOW_CONTROLLER_RUNTIME_TMP_SIZE_LIMIT).
+    tmpSizeLimit: 1Gi
+    # terminationGracePeriodSeconds of runtime pods, as a duration
+    # (FLOW_CONTROLLER_RUNTIME_TERMINATION_GRACE_PERIOD). Keep it above the
+    # runtime's drain deadline (FLOWPIPE_DRAIN_TIMEOUT_MS, default 10s).
+    terminationGracePeriod: 30s
     # Image prefixes flow specs may use (plain string prefix, keep the
     # trailing "/"). Default: the published runtime images
     # (runtime-images.yaml pushes ghcr.io/hurdad/flow-pipe-runtime).
@@ -154,13 +236,35 @@ api:
   enabled: true
   image:
     repository: ghcr.io/hurdad/flow-pipe-api
-    # Defaults to .Chart.AppVersion; see controller.image.
-    tag: ""
+    # "main" until a release exists; "" = .Chart.AppVersion. See
+    # controller.image.
+    tag: main
     digest: ""
     pullPolicy: ""
   replicas: 1
   serviceName: flow-api
   logLevel: info
+  # Stored versions kept per flow (rollback targets); older ones are pruned.
+  # 0 = unlimited (FLOW_API_MAX_FLOW_VERSIONS).
+  maxFlowVersions: 50
+  # HTTP /healthz (liveness) and /readyz (readiness: etcd reachable) on the
+  # http port, HTTPS when api.tls.enabled; no API key needed. grpc.enabled
+  # makes readiness a kubelet gRPC probe (grpc.health.v1) on the grpc port
+  # instead; kubelet gRPC probes cannot do TLS, so it is ignored when
+  # api.tls.enabled.
+  probes:
+    enabled: true
+    liveness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    grpc:
+      enabled: false
   # The API never talks to the Kubernetes API, so it gets its own
   # ServiceAccount with no token mounted.
   serviceAccount:
@@ -199,10 +303,17 @@ api:
     createSecret: false
     # Secret name to reference for FLOW_API_KEY when existingSecret is empty.
     secretName: flow-pipe-api-auth
-    # Secret key holding the API key string.
+    # Secret key holding the API key string. The value may be a
+    # comma-separated list of keys, all accepted: to rotate, set
+    # "new,old", move clients to the new key, then set "new".
     secretKey: api-key
     # API key value used when createSecret is true.
     apiKey: ""
+    # true: the Secret key is mounted as a file and its path passed as
+    # FLOW_API_KEY_FILE (one key per line or comma-separated, # comments).
+    # false: the value is passed as FLOW_API_KEY (secretKeyRef).
+    mountAsFile: true
+    mountPath: /etc/flow-pipe/auth
   tls:
     enabled: false
     # Secret name holding TLS cert/key for the HTTP server.
@@ -253,8 +364,9 @@ api:
 networkPolicy:
   enabled: true
   etcd:
-    # etcd (2379) accepts connections only from the api and controller pods
-    # (plus 2380 between etcd peers in HA mode). Extra NetworkPolicy ingress
+    # etcd (2379) accepts connections only from the api, controller and
+    # etcd backup pods of this release, selected by app.kubernetes.io/*
+    # labels flow specs cannot set (plus 2380 between etcd peers in HA mode). Extra NetworkPolicy ingress
     # rules, e.g. to let Prometheus scrape etcd when etcd.monitor.enabled:
     #   - from:
     #       - namespaceSelector:
@@ -289,3 +401,18 @@ runtime:
   # "restricted" requires flow pods to run non-root with a restricted
   # securityContext; use "baseline" if your runtime images cannot.
   podSecurityStandard: restricted
+
+# --------------------------------------------------
+# PodDisruptionBudgets
+# --------------------------------------------------
+# Off by default: with a single replica a PDB only blocks node drains.
+# Enable with api.replicas/controller.replicas >= 2 and etcd.ha.enabled.
+pdb:
+  enabled: false
+  api:
+    maxUnavailable: 1
+  controller:
+    maxUnavailable: 1
+  # 1 keeps quorum for a 3-member cluster.
+  etcd:
+    maxUnavailable: 1
