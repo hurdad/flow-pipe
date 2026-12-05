@@ -1,0 +1,81 @@
+# Codecov configuration, modelled on payload-manager's.
+#
+# Two uploads, one flag each, from .github/workflows/ci.yml:
+#   cpp  build-test: gcovr over a -DFLOWPIPE_ENABLE_COVERAGE=ON build of the
+#        runtime and stages, running the unit tests
+#   go   go: go test -coverprofile over the root module (pkg/), api,
+#        controller and cli, excluding gen/
+#
+# carryforward keeps a flag's last figure on commits where its job did not
+# run or upload, so the project total does not swing on which jobs reported.
+
+coverage:
+  precision: 1
+  round: down
+  range: "50...90"
+
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        informational: false
+    patch:
+      default:
+        # New and changed lines should be covered even while the project
+        # baseline is still climbing.
+        target: 80%
+        threshold: 0%
+
+flags:
+  cpp:
+    paths: [runtime/, stages/]
+    carryforward: true
+  go:
+    paths: [pkg/, api/, controller/, cli/]
+    carryforward: true
+
+component_management:
+  default_rules:
+    statuses:
+      - type: project
+        target: auto
+        threshold: 1%
+  individual_components:
+    - component_id: runtime
+      name: C++ runtime and stages
+      paths: [runtime/**, stages/**]
+    - component_id: api
+      name: Flow API
+      paths: [api/**]
+    - component_id: controller
+      name: Controller
+      paths: [controller/**]
+    - component_id: cli
+      name: flowctl CLI
+      paths: [cli/**]
+    - component_id: pkg
+      name: Shared Go packages
+      paths: [pkg/**]
+
+# go test writes module import paths; map them back onto the repository.
+# github.com/hurdad/flow-pipe/api/internal/x.go -> api/internal/x.go
+fixes:
+  - "github.com/hurdad/flow-pipe/::"
+
+comment:
+  layout: "reach, diff, flags, files"
+  behavior: default
+  require_changes: true
+
+ignore:
+  - "**/tests/**"
+  - "**/*_test.go"
+  - "build/**"
+  - "cmake-build-*/**"
+  - "third_party/**"
+  - "gen/**"
+  - "**/*.pb.h"
+  - "**/*.pb.cc"
+  - "**/*.pb.go"
+  - "**/*.pb.gw.go"
