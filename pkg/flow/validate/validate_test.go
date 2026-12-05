@@ -26,11 +26,11 @@ func TestValidateMissingStages(t *testing.T) {
 func TestValidateDuplicateQueue(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name: "flow",
-		Queues: []*flowpipev1.Queue{
+		Queues: []*flowpipev1.QueueSpec{
 			{Name: "queue"},
 			{Name: "queue"},
 		},
-		Stages: []*flowpipev1.Stage{{Name: "stage", Type: "noop"}},
+		Stages: []*flowpipev1.StageSpec{{Name: "stage", Type: "noop"}},
 	}
 	err := validate.Validate(spec)
 	assertValidationError(t, err, "queues.name", "duplicate queue name \"queue\"")
@@ -39,10 +39,10 @@ func TestValidateDuplicateQueue(t *testing.T) {
 func TestValidateDuplicateStage(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name:   "flow",
-		Queues: []*flowpipev1.Queue{{Name: "queue"}},
-		Stages: []*flowpipev1.Stage{
-			{Name: "stage", Type: "noop"},
-			{Name: "stage", Type: "noop"},
+		Queues: []*flowpipev1.QueueSpec{{Name: "queue"}},
+		Stages: []*flowpipev1.StageSpec{
+			{Name: "stage", Type: "noop", Threads: 1},
+			{Name: "stage", Type: "noop", Threads: 1},
 		},
 	}
 	err := validate.Validate(spec)
@@ -52,8 +52,8 @@ func TestValidateDuplicateStage(t *testing.T) {
 func TestValidateMissingStageType(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name:   "flow",
-		Queues: []*flowpipev1.Queue{{Name: "queue"}},
-		Stages: []*flowpipev1.Stage{{Name: "stage"}},
+		Queues: []*flowpipev1.QueueSpec{{Name: "queue"}},
+		Stages: []*flowpipev1.StageSpec{{Name: "stage"}},
 	}
 	err := validate.Validate(spec)
 	assertValidationError(t, err, "stages.type", "stage \"stage\" missing type")
@@ -62,8 +62,8 @@ func TestValidateMissingStageType(t *testing.T) {
 func TestValidateUnknownInputQueue(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name:   "flow",
-		Queues: []*flowpipev1.Queue{{Name: "queue"}},
-		Stages: []*flowpipev1.Stage{
+		Queues: []*flowpipev1.QueueSpec{{Name: "queue"}},
+		Stages: []*flowpipev1.StageSpec{
 			{
 				Name:       "stage",
 				Type:       "noop",
@@ -79,8 +79,8 @@ func TestValidateUnknownInputQueue(t *testing.T) {
 func TestValidateUnknownOutputQueue(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name:   "flow",
-		Queues: []*flowpipev1.Queue{{Name: "queue"}},
-		Stages: []*flowpipev1.Stage{
+		Queues: []*flowpipev1.QueueSpec{{Name: "queue"}},
+		Stages: []*flowpipev1.StageSpec{
 			{
 				Name:        "stage",
 				Type:        "noop",
@@ -96,8 +96,8 @@ func TestValidateUnknownOutputQueue(t *testing.T) {
 func TestValidateZeroThreads(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name:   "flow",
-		Queues: []*flowpipev1.Queue{{Name: "queue"}},
-		Stages: []*flowpipev1.Stage{
+		Queues: []*flowpipev1.QueueSpec{{Name: "queue"}},
+		Stages: []*flowpipev1.StageSpec{
 			{
 				Name:    "stage",
 				Type:    "noop",
@@ -112,11 +112,11 @@ func TestValidateZeroThreads(t *testing.T) {
 func TestValidateSuccess(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name: "flow",
-		Queues: []*flowpipev1.Queue{
+		Queues: []*flowpipev1.QueueSpec{
 			{Name: "in"},
 			{Name: "out"},
 		},
-		Stages: []*flowpipev1.Stage{
+		Stages: []*flowpipev1.StageSpec{
 			{
 				Name:        "stage",
 				Type:        "noop",

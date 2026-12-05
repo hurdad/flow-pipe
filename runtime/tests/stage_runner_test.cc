@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "flowpipe/bounded_queue.h"
+#include "flowpipe/observability/local_logging.h"
 #include "flowpipe/payload.h"
 #include "flowpipe/queue_runtime.h"
 #include "flowpipe/stage.h"
@@ -23,6 +24,24 @@
 
 namespace flowpipe {
 namespace {
+
+// Payload checks below use `if (!x.has_value()) { FAIL(); }` rather than
+// ASSERT_TRUE: clang-tidy's bugprone-unchecked-optional-access cannot see
+// through ASSERT_TRUE's AssertionResult and flags every later access.
+
+// The runtime calls InitLocalLogging before starting any stage threads. Do the
+// same here: otherwise spdlog builds its default logger lazily on whichever
+// worker logs first, inside the (uninstrumented) system libspdlog, and TSan
+// reports a race it cannot see the synchronisation for.
+class LocalLoggingEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    observability::InitLocalLogging(/*debug=*/false);
+  }
+};
+
+[[maybe_unused]] const auto* const kLocalLoggingEnv =
+    ::testing::AddGlobalTestEnvironment(new LocalLoggingEnvironment);
 
 class RecordingStageMetrics : public StageMetrics {
  public:
@@ -162,8 +181,12 @@ TEST(RunSourceStageTest, EnqueuesPayloadsAndRecordsMetrics) {
   auto second = output.queue->pop(ctx.stop);
   auto closed = output.queue->pop(ctx.stop);
 
-  ASSERT_TRUE(first.has_value());
-  ASSERT_TRUE(second.has_value());
+  if (!first.has_value()) {
+    FAIL() << "expected first to hold a payload";
+  }
+  if (!second.has_value()) {
+    FAIL() << "expected second to hold a payload";
+  }
   EXPECT_FALSE(closed.has_value());
 
   EXPECT_EQ(metrics.queue_enqueues, 2);
@@ -185,7 +208,9 @@ TEST(RunSourceStageTest, AppliesQueueSchemaIdToPayloads) {
   output.queue->close();
 
   auto first = output.queue->pop(ctx.stop);
-  ASSERT_TRUE(first.has_value());
+  if (!first.has_value()) {
+    FAIL() << "expected first to hold a payload";
+  }
   EXPECT_EQ(first->meta.schema_id, "schema-1");
 }
 
@@ -263,7 +288,9 @@ TEST(RunTransformStageTest, DequeuesTransformsAndRecordsMetrics) {
   auto out_payload = output.queue->pop(ctx.stop);
   auto closed = output.queue->pop(ctx.stop);
 
-  ASSERT_TRUE(out_payload.has_value());
+  if (!out_payload.has_value()) {
+    FAIL() << "expected out_payload to hold a payload";
+  }
   EXPECT_FALSE(closed.has_value());
   EXPECT_EQ(metrics.queue_dequeues, 1);
   EXPECT_EQ(metrics.queue_enqueues, 1);
@@ -311,7 +338,9 @@ TEST(RunTransformStageTest, PreservesInputMetadataWhenStageRebuildsPayload) {
   output.queue->close();
 
   auto out_payload = output.queue->pop(ctx.stop);
-  ASSERT_TRUE(out_payload.has_value());
+  if (!out_payload.has_value()) {
+    FAIL() << "expected out_payload to hold a payload";
+  }
   EXPECT_EQ(out_payload->meta.trace_id[0], 0xCD);
   EXPECT_EQ(out_payload->meta.flags, 7u);
   EXPECT_EQ(out_payload->meta.schema_id, "schema-1");

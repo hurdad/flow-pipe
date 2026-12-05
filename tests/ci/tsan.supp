@@ -1,0 +1,48 @@
+# ThreadSanitizer suppressions for code flow-pipe does not own.
+#
+# gRPC, abseil and protobuf come from the system packages, which are not built
+# with -fsanitize=thread. TSan cannot see their internal synchronisation (the
+# completion-queue handoff, abseil's mutexes and GraphCycles, the event engine's
+# epoll fd), so it reports the handoff of every request and response between
+# their threads as a race.
+#
+# Deliberately not `race:libgrpc.so`: a race suppression matches any frame in
+# either stack, and the OTLP exporters run our callbacks on gRPC threads, so that
+# one line would hide a race in our own code too. called_from_lib only stops
+# TSan intercepting calls (memcpy, free, epoll_wait, ...) made from inside
+# these libraries.
+called_from_lib:libgrpc.so
+called_from_lib:libgrpc++.so
+called_from_lib:libgpr.so
+called_from_lib:libprotobuf.so
+called_from_lib:libabsl_graphcycles_internal.so
+called_from_lib:libabsl_synchronization.so
+called_from_lib:libabsl_base.so
+called_from_lib:libabsl_cord.so
+called_from_lib:libabsl_cord_internal.so
+called_from_lib:libabsl_cordz_info.so
+called_from_lib:libabsl_strings.so
+# absl::Status refcounting across gRPC threads (StatusRep::Unref).
+called_from_lib:libabsl_status.so
+# cctz's time-zone cache, loaded by gRPC under a mutex TSan cannot see.
+called_from_lib:libabsl_time_zone.so
+# OpenTelemetry's SDK (export threads, the periodic metric reader) is a
+# system library built without TSan, like gRPC above.
+called_from_lib:libopentelemetry_common.so
+called_from_lib:libopentelemetry_trace.so
+called_from_lib:libopentelemetry_metrics.so
+called_from_lib:libopentelemetry_logs.so
+called_from_lib:libopentelemetry_resources.so
+called_from_lib:libopentelemetry_exporter_otlp_grpc.so
+called_from_lib:libopentelemetry_exporter_otlp_grpc_client.so
+called_from_lib:libopentelemetry_exporter_otlp_grpc_metrics.so
+called_from_lib:libopentelemetry_exporter_otlp_grpc_log.so
+called_from_lib:libopentelemetry_otlp_recordable.so
+called_from_lib:libopentelemetry_proto.so
+called_from_lib:libopentelemetry_proto_grpc.so
+called_from_lib:libopentelemetry_exporter_ostream_span.so
+called_from_lib:libopentelemetry_exporter_otlp_http.so
+called_from_lib:libopentelemetry_exporter_otlp_http_client.so
+called_from_lib:libopentelemetry_exporter_otlp_http_log.so
+called_from_lib:libopentelemetry_exporter_otlp_http_metric.so
+called_from_lib:libopentelemetry_http_client_curl.so

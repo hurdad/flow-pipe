@@ -1,0 +1,286 @@
+name: CI
+
+# Modelled on payload-manager's ci.yml: clang-format, clang-tidy, a coverage
+# build uploaded to Codecov, ASan+UBSan and TSan, and the Go modules.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# The ubuntu:26.04 containers have dash as /bin/sh; the steps use bash-only
+# syntax (arrays, mapfile, pipefail).
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Secrets are not passed to Dependabot or fork pull requests, so
+  # secrets.CODECOV_TOKEN expands to "". Every Codecov step is gated on this
+  # instead of failing a build whose tests passed.
+  HAS_CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN != '' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Static checks
+  # ---------------------------------------------------------------------------
+  format:
+    name: clang-format
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Install clang-format
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang-format cmake git ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check formatting
+        run: |
+          cmake -DCLANG_FORMAT_EXE="$(command -v clang-format)" \
+                -DSOURCE_DIR="$PWD" -DCHECK=ON \
+                -P cmake/RunClangFormat.cmake
+
+  tidy:
+    name: clang-tidy
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Bootstrap
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-cpp-deps
+        with:
+          extra-packages: clang-tidy clang-tools
+      # clang-tidy needs compile_commands.json plus every generated header.
+      - name: Configure and generate protos
+        run: |
+          cmake -S . -B build -G Ninja -DFLOWPIPE_ENABLE_OTEL=ON -DBUILD_TESTING=ON
+          cmake --build build --target flowpipe_proto stage_noop_source_proto stage_noop_transform_proto
+      # Tests are included: FLOWPIPE_ENABLE_CLANG_TIDY applies .clang-tidy to
+      # every target, so they have to stay clean too.
+      # -DFMT_CONSTEVAL=: fmt's consteval format-string checks trip clang's
+      # parser on GCC-built system fmt headers.
+      - name: Run clang-tidy on our sources
+        run: |
+          mapfile -t files < <(python3 -c "
+          import json
+          keep = ('/runtime/', '/stages/')
+          seen = set()
+          for e in json.load(open('build/compile_commands.json')):
+              f = e['file']
+              if any(k in f for k in keep) and '.pb.cc' not in f and f not in seen:
+                  seen.add(f); print(f)
+          ")
+          printf 'Analysing %d translation units\n' "${#files[@]}"
+          run-clang-tidy -p build -quiet -j"$(nproc)" \
+            -extra-arg=-DFMT_CONSTEVAL= "${files[@]}"
+
+  # ---------------------------------------------------------------------------
+  # C++ build, tests and coverage
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: Build, unit tests and coverage
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    steps:
+      - name: Bootstrap
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-cpp-deps
+        with:
+          extra-packages: gcovr
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DFLOWPIPE_ENABLE_COVERAGE=ON \
+            -DFLOWPIPE_ENABLE_OTEL=ON \
+            -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --output-junit test-results.xml
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() && env.HAS_CODECOV_TOKEN == 'true' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: build/test-results.xml
+          flags: cpp
+      # Run from the source root, as gcovr resolves each .gcda's working
+      # directory relative to it.
+      - name: Generate coverage report
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          gcovr --root . build \
+            --exclude '(.*/)?build/.*' \
+            --exclude '(.*/)?cmake-build-[^/]*/.*' \
+            --exclude '(.*/)?tests/.*' \
+            --exclude '(.*/)?third_party/.*' \
+            --exclude '.*\.pb\.(h|cc)$' \
+            --xml-pretty --output coverage.xml \
+            --print-summary
+          lines=$(python3 -c "
+          import xml.etree.ElementTree as ET
+          r = ET.parse('coverage.xml').getroot()
+          print(sum(len(c.findall('lines/line')) for c in r.findall('.//class')))
+          ")
+          echo "coverage.xml describes $lines lines"
+          if [ "$lines" -eq 0 ]; then
+            echo "::error::Coverage report is empty — gcovr found no .gcda data. Refusing to upload 0%."
+            exit 1
+          fi
+      - name: Note skipped Codecov upload
+        if: ${{ !cancelled() && env.HAS_CODECOV_TOKEN != 'true' }}
+        run: |
+          echo "::notice::CODECOV_TOKEN is not available to this run (Dependabot or fork PR); skipping the Codecov uploads. Coverage was still generated and checked non-empty above."
+      - name: Upload to Codecov
+        if: ${{ !cancelled() && env.HAS_CODECOV_TOKEN == 'true' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          flags: cpp
+          fail_ci_if_error: true
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            sanitize: address,undefined
+            exclude_tests: ""
+          # RejectsConfigurationAndDestroysInstance is the one test that builds
+          # a google::protobuf::Struct. The system libprotobuf is not built with
+          # TSan, and the Map insert segfaults inside protobuf's own headers
+          # before any flow-pipe code runs. It runs under ASan+UBSan.
+          - name: tsan
+            sanitize: thread
+            exclude_tests: "RejectsConfigurationAndDestroysInstance"
+    container:
+      image: ubuntu:26.04
+      # seccomp=unconfined: TSan re-execs itself with ASLR disabled when the
+      # kernel's mmap randomisation is wider than its shadow layout allows,
+      # and Docker's default profile refuses that personality() call.
+      options: --security-opt seccomp=unconfined
+    env:
+      ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:report_signal_unsafe=0"
+    steps:
+      # Added here, not in env above: in a container job github.workspace is
+      # the host's path, which does not exist inside the container, and TSan
+      # exits 66 before main when it cannot read the suppressions file.
+      - name: Point TSan at its suppressions
+        run: |
+          supp="$GITHUB_WORKSPACE/tests/ci/tsan.supp"
+          echo "TSAN_OPTIONS=${TSAN_OPTIONS}:suppressions=${supp}" >> "$GITHUB_ENV"
+      - name: Bootstrap
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-cpp-deps
+      # RelWithDebInfo so the reports carry line numbers without -O0 hiding
+      # races and lifetime bugs.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DFLOWPIPE_SANITIZERS=${{ matrix.sanitize }} \
+            -DFLOWPIPE_ENABLE_OTEL=ON \
+            -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build
+      - name: Unit tests
+        run: |
+          args=(--test-dir build --output-on-failure --timeout 300)
+          if [ -n "${{ matrix.exclude_tests }}" ]; then
+            args+=(-E "${{ matrix.exclude_tests }}")
+          fi
+          ctest "${args[@]}"
+
+  # ---------------------------------------------------------------------------
+  # Go: the root module (pkg/, gen/) and the api, controller and cli modules
+  # ---------------------------------------------------------------------------
+  go:
+    name: Go build, vet and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            api/go.sum
+            controller/go.sum
+            cli/go.sum
+      - name: Build, vet and test each module
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          unformatted=$(gofmt -l . | grep -v '^gen/' || true)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on: $unformatted"
+            echo "$unformatted" | xargs gofmt -d
+            exit 1
+          fi
+          for m in . api controller cli; do
+            echo "::group::$m"
+            name=$(basename "$(cd "$m" && pwd)")
+            [ "$m" = . ] && name=root
+            (
+              cd "$m"
+              go build ./...
+              go vet ./...
+              pkgs=$(go list ./... | grep -v '/gen/' | paste -sd, -)
+              go run gotest.tools/gotestsum@v1.13.0 \
+                --junitfile "$root/go-test-results-$name.xml" --format testname \
+                -- -race -covermode=atomic -coverprofile="$root/go-coverage-$name.out" \
+                   -coverpkg="$pkgs" ./...
+              go tool cover -func="$root/go-coverage-$name.out" | tail -1
+            )
+            echo "::endgroup::"
+          done
+      - name: Upload Go test results to Codecov
+        if: ${{ !cancelled() && env.HAS_CODECOV_TOKEN == 'true' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: go-test-results-root.xml,go-test-results-api.xml,go-test-results-controller.xml,go-test-results-cli.xml
+          flags: go
+      - name: Upload Go coverage to Codecov
+        if: ${{ !cancelled() && env.HAS_CODECOV_TOKEN == 'true' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: go-coverage-root.out,go-coverage-api.out,go-coverage-controller.out,go-coverage-cli.out
+          flags: go
+          fail_ci_if_error: true

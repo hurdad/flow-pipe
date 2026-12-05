@@ -1,11 +1,3 @@
-#include "flowpipe/stage.h"
-#include "flowpipe/configurable_stage.h"
-#include "flowpipe/observability/logging.h"
-#include "flowpipe/plugin.h"
-#include "flowpipe/protobuf_config.h"
-
-#include "noop_source.pb.h"
-
 #include <google/protobuf/struct.pb.h>
 
 #include <chrono>
@@ -14,15 +6,19 @@
 #include <string>
 #include <thread>
 
+#include "flowpipe/configurable_stage.h"
+#include "flowpipe/observability/logging.h"
+#include "flowpipe/plugin.h"
+#include "flowpipe/protobuf_config.h"
+#include "flowpipe/stage.h"
+#include "noop_source.pb.h"
+
 using namespace flowpipe;
 
-using NoopSourceConfig =
-    flowpipe::stages::noop::source::v1::NoopSourceConfig;
+using NoopSourceConfig = flowpipe::stages::noop::source::v1::NoopSourceConfig;
 
-class NoopSource final
-    : public ISourceStage,
-      public ConfigurableStage {
-public:
+class NoopSource final : public ISourceStage, public ConfigurableStage {
+ public:
   std::string name() const override {
     return "noop_source";
   }
@@ -48,10 +44,7 @@ public:
 
     config_ = std::move(cfg);
 
-    base_message_ =
-        config_.message().empty()
-            ? std::string("noop_source")
-            : config_.message();
+    base_message_ = config_.message().empty() ? std::string("noop_source") : config_.message();
 
     delay_ = std::chrono::milliseconds(config_.delay_ms());
     max_messages_ = config_.max_messages();
@@ -88,8 +81,7 @@ public:
     // ----------------------------------------------------------
     // Build payload
     // ----------------------------------------------------------
-    std::string msg =
-        base_message_ + " #" + std::to_string(counter_);
+    std::string msg = base_message_ + " #" + std::to_string(counter_);
 
     const size_t size = msg.size();
 
@@ -115,7 +107,7 @@ public:
     return true;
   }
 
-private:
+ private:
   // ------------------------------------------------------------
   // Configuration
   // ------------------------------------------------------------

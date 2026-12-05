@@ -51,8 +51,7 @@ static uint64_t JemallocStat(const char* name) {
 // Periodic metric reader option mapping
 // ------------------------------------------------------------
 static metrics_sdk::PeriodicExportingMetricReaderOptions CreatePeriodicMetricReaderOptions(
-    const flowpipe::v1::ObservabilityConfig::MetricsConfig& cfg, const GlobalDefaults& global,
-    bool debug) {
+    const flowpipe::v1::ObservabilityConfig::MetricsConfig& cfg, bool debug) {
   metrics_sdk::PeriodicExportingMetricReaderOptions opts;
 
   if (cfg.collection_interval_ms() > 0) {
@@ -133,7 +132,7 @@ void InitMetrics(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
   // ----------------------------------------------------------
   // Metric reader
   // ----------------------------------------------------------
-  auto reader_opts = CreatePeriodicMetricReaderOptions(metrics_cfg, global, debug);
+  auto reader_opts = CreatePeriodicMetricReaderOptions(metrics_cfg, debug);
 
   auto reader =
       metrics_sdk::PeriodicExportingMetricReaderFactory::Create(std::move(exporter), reader_opts);
@@ -240,11 +239,13 @@ void InitMetrics(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
   }
 
   if (debug) {
-    fprintf(stderr,
-            "[otel] metrics enabled "
-            "(stage=%d queue=%d flow=%d histograms=%d counters_only=%d jemalloc=%d)\n",
-            state.stage_metrics_enabled, state.queue_metrics_enabled, state.flow_metrics_enabled,
-            state.latency_histograms, state.metrics_counters_only, state.jemalloc_metrics_enabled);
+    (void)fprintf(stderr,
+                  "[otel] metrics enabled "
+                  "(stage=%d queue=%d flow=%d histograms=%d counters_only=%d "
+                  "jemalloc=%d)\n",
+                  state.stage_metrics_enabled, state.queue_metrics_enabled,
+                  state.flow_metrics_enabled, state.latency_histograms, state.metrics_counters_only,
+                  state.jemalloc_metrics_enabled);
   }
 }
 

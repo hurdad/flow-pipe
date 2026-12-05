@@ -18,10 +18,18 @@
 namespace flowpipe {
 namespace {
 
+// The registry owns its loader and deletes it on destruction, so the call
+// counters live in a separately owned struct the test can read afterwards.
+struct RecordingStats {
+  int unload_calls = 0;
+  std::string last_unloaded_path;
+  std::vector<std::string> load_calls;
+};
+
 class RecordingLoader : public StageLoader {
  public:
   LoadedPlugin load(const std::string& plugin_name) override {
-    load_calls.push_back(plugin_name);
+    stats->load_calls.push_back(plugin_name);
     if (throw_on_load) {
       throw std::runtime_error("load failure");
     }
@@ -29,8 +37,8 @@ class RecordingLoader : public StageLoader {
   }
 
   void unload(LoadedPlugin& plugin) override {
-    ++unload_calls;
-    last_unloaded_path = plugin.path;
+    ++stats->unload_calls;
+    stats->last_unloaded_path = plugin.path;
   }
 
   LoadedPlugin loaded_plugin{
@@ -41,22 +49,25 @@ class RecordingLoader : public StageLoader {
   };
 
   bool throw_on_load = false;
-  int unload_calls = 0;
-  std::string last_unloaded_path;
-  std::vector<std::string> load_calls;
+  std::shared_ptr<RecordingStats> stats = std::make_shared<RecordingStats>();
+};
+
+struct ThreadSafeRecordingStats {
+  std::atomic<int> load_calls{0};
+  std::atomic<int> unload_calls{0};
 };
 
 class ThreadSafeRecordingLoader : public StageLoader {
  public:
   LoadedPlugin load(const std::string& plugin_name) override {
-    load_calls.fetch_add(1, std::memory_order_relaxed);
+    stats->load_calls.fetch_add(1, std::memory_order_relaxed);
     LoadedPlugin plugin = loaded_plugin;
     plugin.path = plugin_name + ".so";
     return plugin;
   }
 
   void unload(LoadedPlugin&) override {
-    unload_calls.fetch_add(1, std::memory_order_relaxed);
+    stats->unload_calls.fetch_add(1, std::memory_order_relaxed);
   }
 
   LoadedPlugin loaded_plugin{
@@ -66,8 +77,7 @@ class ThreadSafeRecordingLoader : public StageLoader {
       .path = "fake.so",
   };
 
-  std::atomic<int> load_calls{0};
-  std::atomic<int> unload_calls{0};
+  std::shared_ptr<ThreadSafeRecordingStats> stats = std::make_shared<ThreadSafeRecordingStats>();
 };
 
 class DummyStage : public IStage {
@@ -132,12 +142,12 @@ static void DestroyStageThunk(IStage* stage) {
 TEST(StageRegistryTest, PropagatesPluginLoadFailures) {
   auto loader = std::make_unique<RecordingLoader>();
   loader->throw_on_load = true;
-  auto* loader_ptr = loader.get();
+  auto stats = loader->stats;
 
   StageRegistry registry(std::move(loader));
   EXPECT_THROW(registry.create_stage("missing", nullptr), std::runtime_error);
-  EXPECT_EQ(loader_ptr->load_calls.size(), 1u);
-  EXPECT_EQ(loader_ptr->unload_calls, 0);
+  EXPECT_EQ(stats->load_calls.size(), 1u);
+  EXPECT_EQ(stats->unload_calls, 0);
 }
 
 TEST(StageRegistryTest, ThrowsWhenPluginCreateReturnsNull) {
@@ -147,15 +157,15 @@ TEST(StageRegistryTest, ThrowsWhenPluginCreateReturnsNull) {
   auto loader = std::make_unique<RecordingLoader>();
   loader->loaded_plugin.create = &CreateNullStage;
   loader->loaded_plugin.destroy = &DestroyStageThunk;
-  auto* loader_ptr = loader.get();
+  auto stats = loader->stats;
 
   {
     StageRegistry registry(std::move(loader));
     EXPECT_THROW(registry.create_stage("bad", nullptr), std::runtime_error);
   }
 
-  EXPECT_EQ(loader_ptr->unload_calls, 1);
-  EXPECT_EQ(loader_ptr->last_unloaded_path, "fake.so");
+  EXPECT_EQ(stats->unload_calls, 1);
+  EXPECT_EQ(stats->last_unloaded_path, "fake.so");
   EXPECT_EQ(destroy_counter.count, 0);
 
   g_destroy_counter = nullptr;
@@ -168,7 +178,7 @@ TEST(StageRegistryTest, RejectsConfigurationAndDestroysInstance) {
   auto loader = std::make_unique<RecordingLoader>();
   loader->loaded_plugin.create = &CreateRejectingStage;
   loader->loaded_plugin.destroy = &DestroyStageThunk;
-  auto* loader_ptr = loader.get();
+  auto stats = loader->stats;
 
   {
     StageRegistry registry(std::move(loader));
@@ -178,7 +188,7 @@ TEST(StageRegistryTest, RejectsConfigurationAndDestroysInstance) {
   }
 
   EXPECT_EQ(destroy_counter.count, 1);
-  EXPECT_EQ(loader_ptr->unload_calls, 1);
+  EXPECT_EQ(stats->unload_calls, 1);
 
   g_destroy_counter = nullptr;
 }
@@ -190,7 +200,7 @@ TEST(StageRegistryTest, DestroyAndShutdownReleaseInstances) {
   auto loader = std::make_unique<RecordingLoader>();
   loader->loaded_plugin.create = &CreateDummyStage;
   loader->loaded_plugin.destroy = &DestroyStageThunk;
-  auto* loader_ptr = loader.get();
+  auto stats = loader->stats;
 
   {
     StageRegistry registry(std::move(loader));
@@ -204,7 +214,7 @@ TEST(StageRegistryTest, DestroyAndShutdownReleaseInstances) {
   }
 
   EXPECT_EQ(destroy_counter.count, 2);
-  EXPECT_EQ(loader_ptr->unload_calls, 1);
+  EXPECT_EQ(stats->unload_calls, 1);
 
   g_destroy_counter = nullptr;
 }
@@ -224,7 +234,7 @@ TEST(StageRegistryTest, ConcurrentCreateDestroyAndShutdownAreSynchronized) {
   auto loader = std::make_unique<ThreadSafeRecordingLoader>();
   loader->loaded_plugin.create = &CreateDummyStage;
   loader->loaded_plugin.destroy = &AtomicDestroyStageThunk;
-  auto* loader_ptr = loader.get();
+  auto stats = loader->stats;
 
   constexpr int kThreads = 8;
   constexpr int kIterationsPerThread = 200;
@@ -252,8 +262,8 @@ TEST(StageRegistryTest, ConcurrentCreateDestroyAndShutdownAreSynchronized) {
   }
 
   EXPECT_EQ(destroy_count.load(std::memory_order_relaxed), kThreads * kIterationsPerThread);
-  EXPECT_EQ(loader_ptr->load_calls.load(std::memory_order_relaxed), 1);
-  EXPECT_EQ(loader_ptr->unload_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(stats->load_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(stats->unload_calls.load(std::memory_order_relaxed), 1);
 
   g_atomic_destroy_counter = nullptr;
 }

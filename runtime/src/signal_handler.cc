@@ -20,7 +20,7 @@ static void handle_signal(int) {
 void SignalHandler::install(std::atomic<bool>& stop_flag) {
   g_stop_flag = &stop_flag;
 
-  struct sigaction sa {};
+  struct sigaction sa{};
   sa.sa_handler = handle_signal;
   sigemptyset(&sa.sa_mask);
   // SA_RESTART: automatically restart interrupted syscalls where possible.

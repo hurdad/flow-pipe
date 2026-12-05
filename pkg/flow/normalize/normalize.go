@@ -3,6 +3,8 @@ package normalize
 import (
 	"sort"
 
+	"google.golang.org/protobuf/proto"
+
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 )
 
@@ -11,7 +13,10 @@ func Normalize(in *flowpipev1.FlowSpec) *flowpipev1.FlowSpec {
 		return nil
 	}
 
-	spec := *in
+	// Deep copy: a struct copy would share the Queues/Stages slices and their
+	// elements with the caller, so sorting and defaulting would mutate the
+	// input (and copies the message's internal mutex; go vet copylocks).
+	spec := proto.Clone(in).(*flowpipev1.FlowSpec)
 
 	// Sort queues by name
 	sort.Slice(spec.Queues, func(i, j int) bool {
@@ -30,5 +35,5 @@ func Normalize(in *flowpipev1.FlowSpec) *flowpipev1.FlowSpec {
 		return spec.Stages[i].Name < spec.Stages[j].Name
 	})
 
-	return &spec
+	return spec
 }

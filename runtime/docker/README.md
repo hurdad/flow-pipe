@@ -102,8 +102,8 @@ docker build -f runtime/docker/Dockerfile \
 Example tag:
 
 ```
-main-ubuntu24.04
-0.1.0-ubuntu24.04
+main-ubuntu26.04
+0.1.0-ubuntu26.04
 ```
 
 ---
@@ -114,9 +114,9 @@ All images **must share the same tag**.
 
 Correct:
 ```
-flow-pipe-runtime:0.1.0-ubuntu24.04
-flow-pipe-base:0.1.0-ubuntu24.04
-flow-pipe-dev:0.1.0-ubuntu24.04
+flow-pipe-runtime:0.1.0-ubuntu26.04
+flow-pipe-base:0.1.0-ubuntu26.04
+flow-pipe-dev:0.1.0-ubuntu26.04
 ```
 
 Incorrect:

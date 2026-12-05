@@ -54,7 +54,8 @@ inline void json_escape_string(const std::string& s, std::ostream& out) {
       default:
         if (c < 0x20) {
           char buf[7];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          // Always fits: c < 0x20, so exactly 6 chars + NUL.
+          (void)std::snprintf(buf, sizeof(buf), "\\u%04x", c);
           out << buf;
         } else {
           out << static_cast<char>(c);

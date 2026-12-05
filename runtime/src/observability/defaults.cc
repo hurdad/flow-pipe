@@ -56,10 +56,9 @@ GlobalDefaults LoadFromEnv() {
       cfg.otlp_use_ssl_credentials = true;
     }
   }
-  if (const char* v = std::getenv("FLOWPIPE_OTEL_USE_SSL_CREDENTIALS")) {
-    cfg.otlp_use_ssl_credentials =
-        GetEnvBool("FLOWPIPE_OTEL_USE_SSL_CREDENTIALS", cfg.otlp_use_ssl_credentials);
-  }
+  // GetEnvBool keeps the current value when the variable is unset.
+  cfg.otlp_use_ssl_credentials =
+      GetEnvBool("FLOWPIPE_OTEL_USE_SSL_CREDENTIALS", cfg.otlp_use_ssl_credentials);
 
   // Policy: can flows override endpoints?
   cfg.allow_endpoint_overrides = GetEnvBool("FLOWPIPE_ALLOW_FLOW_ENDPOINT_OVERRIDES", false);

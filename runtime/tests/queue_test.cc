@@ -21,7 +21,7 @@ TEST(BoundedQueueTest, PushAndPop) {
   auto item = queue.pop(stop);
 
   ASSERT_TRUE(item.has_value());
-  EXPECT_EQ(*item, 42);
+  EXPECT_EQ(item, 42);
 }
 
 // BoundedQueue CVs are notified by close(), not by stop alone.
@@ -82,8 +82,8 @@ TEST(BoundedQueueTest, ItemsDrainedAfterClose) {
 
   ASSERT_TRUE(first.has_value());
   ASSERT_TRUE(second.has_value());
-  EXPECT_EQ(*first, 1);
-  EXPECT_EQ(*second, 2);
+  EXPECT_EQ(first, 1);
+  EXPECT_EQ(second, 2);
   EXPECT_FALSE(closed.has_value());
 }
 

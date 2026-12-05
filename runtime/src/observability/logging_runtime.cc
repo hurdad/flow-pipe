@@ -4,6 +4,8 @@
 
 #if FLOWPIPE_ENABLE_OTEL
 
+#include <opentelemetry/version.h>
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -45,8 +47,13 @@ static logs_sdk::BatchLogRecordProcessorOptions CreateBatchLoggingOptions(
   if (cfg.schedule_delay_ms() > 0)
     opts.schedule_delay_millis = std::chrono::milliseconds(cfg.schedule_delay_ms());
 
+  // The batch export timeout option was added in opentelemetry-cpp 1.24;
+  // older SDKs (e.g. Ubuntu 26.04's 1.23) ignore this setting.
+#if OPENTELEMETRY_VERSION_MAJOR > 1 || \
+    (OPENTELEMETRY_VERSION_MAJOR == 1 && OPENTELEMETRY_VERSION_MINOR >= 24)
   if (cfg.export_timeout_ms() > 0)
     opts.export_timeout_millis = std::chrono::milliseconds(cfg.export_timeout_ms());
+#endif
 
   // Debug intent → faster flush, smaller batches
   if (debug) {

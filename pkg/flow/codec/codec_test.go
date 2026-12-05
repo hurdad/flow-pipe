@@ -11,10 +11,10 @@ import (
 func TestJSONRoundTrip(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name: "flow",
-		Queues: []*flowpipev1.Queue{
+		Queues: []*flowpipev1.QueueSpec{
 			{Name: "in", Capacity: 128},
 		},
-		Stages: []*flowpipev1.Stage{
+		Stages: []*flowpipev1.StageSpec{
 			{Name: "stage", Type: "noop"},
 		},
 	}

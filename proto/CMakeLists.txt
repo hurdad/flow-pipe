@@ -60,6 +60,9 @@ add_library(flowpipe_proto STATIC
         ${GENERATED_SRCS}
 )
 
+# Generated code: never run clang-tidy on it.
+set_target_properties(flowpipe_proto PROPERTIES CXX_CLANG_TIDY "")
+
 target_link_libraries(flowpipe_proto
         PUBLIC protobuf::libprotobuf
 )

@@ -10,6 +10,8 @@ CTestTestfile.cmake
 Makefile
 compile_commands.json
 *.cmake
+# ...but not the project's own CMake scripts
+!cmake/*.cmake
 
 # Binaries / libraries
 *.o

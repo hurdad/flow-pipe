@@ -1,15 +1,15 @@
-#include "flowpipe/stage.h"
 #include "flowpipe/plugin.h"
+#include "flowpipe/stage.h"
 
 // Logging (plugin-safe)
-#include "flowpipe/observability/logging.h"
-
 #include <cstdio>
+
+#include "flowpipe/observability/logging.h"
 
 using namespace flowpipe;
 
 class StdoutSink final : public ISinkStage {
-public:
+ public:
   std::string name() const override {
     return "stdout_sink";
   }
@@ -37,22 +37,24 @@ public:
     // ----------------------------------------------------------
     // Write payload bytes to stdout
     // ----------------------------------------------------------
-    std::fwrite(payload.data(), 1, payload.size, stdout);
-    std::fwrite("\n", 1, 1, stdout);
-    std::fflush(stdout);
+    const bool ok = std::fwrite(payload.data(), 1, payload.size, stdout) == payload.size &&
+                    std::fputc('\n', stdout) != EOF && std::fflush(stdout) == 0;
+    if (!ok) {
+      FP_LOG_WARN("stdout_sink failed to write payload to stdout");
+    }
   }
 };
 
 extern "C" {
 
-  FLOWPIPE_PLUGIN_API IStage* flowpipe_create_stage() {
-    FP_LOG_INFO("creating stdout_sink stage");
-    return new StdoutSink();
-  }
+FLOWPIPE_PLUGIN_API IStage* flowpipe_create_stage() {
+  FP_LOG_INFO("creating stdout_sink stage");
+  return new StdoutSink();
+}
 
-  FLOWPIPE_PLUGIN_API void flowpipe_destroy_stage(IStage* stage) {
-    FP_LOG_INFO("destroying stdout_sink stage");
-    delete stage;
-  }
+FLOWPIPE_PLUGIN_API void flowpipe_destroy_stage(IStage* stage) {
+  FP_LOG_INFO("destroying stdout_sink stage");
+  delete stage;
+}
 
 }  // extern "C"

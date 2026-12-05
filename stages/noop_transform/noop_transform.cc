@@ -1,26 +1,22 @@
-#include "flowpipe/stage.h"
+#include <google/protobuf/struct.pb.h>
+
+#include <chrono>
+#include <string>
+#include <thread>
+
 #include "flowpipe/configurable_stage.h"
 #include "flowpipe/observability/logging.h"
 #include "flowpipe/plugin.h"
 #include "flowpipe/protobuf_config.h"
-
+#include "flowpipe/stage.h"
 #include "noop_transform.pb.h"
-
-#include <google/protobuf/struct.pb.h>
-
-#include <thread>
-#include <chrono>
-#include <string>
 
 using namespace flowpipe;
 
-using NoopTransformConfig =
-    flowpipe::stages::noop::v1::NoopTransformConfig;
+using NoopTransformConfig = flowpipe::stages::noop::v1::NoopTransformConfig;
 
-class NoopTransform final
-    : public ITransformStage
-    , public ConfigurableStage {
-public:
+class NoopTransform final : public ITransformStage, public ConfigurableStage {
+ public:
   std::string name() const override {
     return "noop_transform";
   }
@@ -62,9 +58,7 @@ public:
   // ------------------------------------------------------------
   // ITransformStage
   // ------------------------------------------------------------
-  void process(StageContext& ctx,
-               const Payload& input,
-               Payload& output) override {
+  void process(StageContext& ctx, const Payload& input, Payload& output) override {
     if (ctx.stop.stop_requested()) {
       return;
     }
@@ -74,15 +68,14 @@ public:
     }
 
     if (config_.delay_ms() > 0) {
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds(config_.delay_ms()));
+      std::this_thread::sleep_for(std::chrono::milliseconds(config_.delay_ms()));
     }
 
     // Pass-through
     output = input;
   }
 
-private:
+ private:
   NoopTransformConfig config_{};
 };
 

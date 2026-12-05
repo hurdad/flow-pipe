@@ -18,7 +18,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAMESPACE: hurdad
-  OS_TAG: ubuntu24.04
+  OS_TAG: ubuntu26.04
 
 jobs:
   # ------------------------------------------------------------

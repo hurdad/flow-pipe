@@ -291,7 +291,7 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
     }
 
     for (const auto& s : spec.stages()) {
-      const std::string stage_name = s.name();
+      const std::string& stage_name = s.name();
       FP_LOG_INFO_FMT("initializing stage '{}' type={} threads={}", stage_name, s.type(),
                       s.threads());
 
@@ -378,8 +378,8 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
       }
 
       if (kind == StageKind::kSource) {
-        auto out = queues.at(s.output_queue());
-        auto queue_remaining_producers = queue_producer_workers.at(s.output_queue());
+        const auto& out = queues.at(s.output_queue());
+        const auto& queue_remaining_producers = queue_producer_workers.at(s.output_queue());
         for (uint32_t i = 0; i < worker_stages.size(); ++i) {
           auto* worker_stage = worker_stages[i];
           auto* src = dynamic_cast<ISourceStage*>(worker_stage);
@@ -427,9 +427,9 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
           }
         }
       } else if (kind == StageKind::kTransform) {
-        auto in = queues.at(s.input_queue());
-        auto out = queues.at(s.output_queue());
-        auto queue_remaining_producers = queue_producer_workers.at(s.output_queue());
+        const auto& in = queues.at(s.input_queue());
+        const auto& out = queues.at(s.output_queue());
+        const auto& queue_remaining_producers = queue_producer_workers.at(s.output_queue());
         for (uint32_t i = 0; i < worker_stages.size(); ++i) {
           auto* worker_stage = worker_stages[i];
           auto* xf = dynamic_cast<ITransformStage*>(worker_stage);
@@ -477,7 +477,7 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
           }
         }
       } else if (kind == StageKind::kSink) {
-        auto in = queues.at(s.input_queue());
+        const auto& in = queues.at(s.input_queue());
         for (uint32_t i = 0; i < worker_stages.size(); ++i) {
           auto* worker_stage = worker_stages[i];
           auto* sink = dynamic_cast<ISinkStage*>(worker_stage);

@@ -21,6 +21,9 @@ add_library(stage_noop_transform_proto STATIC
         ${PROTO_HDRS}
 )
 
+# Generated code: never run clang-tidy on it.
+set_target_properties(stage_noop_transform_proto PROPERTIES CXX_CLANG_TIDY "")
+
 target_link_libraries(stage_noop_transform_proto
         PUBLIC protobuf::libprotobuf
 )

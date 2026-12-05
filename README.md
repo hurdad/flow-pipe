@@ -207,7 +207,7 @@ make controller
 make cli
 ```
 
-`make all` runs `git submodule update --init --recursive` for you. If you want to build the runtime with OpenTelemetry enabled, configure CMake manually with `-DFLOWPIPE_ENABLE_OTEL=ON` (see `runtime/README.md` for details).
+`make all` runs `git submodule update --init --recursive` for you. If you want to build the runtime with OpenTelemetry enabled, install the system `opentelemetry-cpp-dev` package and configure CMake manually with `-DFLOWPIPE_ENABLE_OTEL=ON` (see `runtime/README.md` for details).
 
 CMake defaults to installing the runtime under `/opt/flow-pipe` inside the Docker images. Use `make install` (after `make configure`) to install locally with your chosen prefix.
 

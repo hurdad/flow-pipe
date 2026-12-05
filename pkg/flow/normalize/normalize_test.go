@@ -15,12 +15,12 @@ func TestNormalizeNilSpec(t *testing.T) {
 
 func TestNormalizeSortsAndDefaults(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
-		Queues: []*flowpipev1.Queue{
+		Queues: []*flowpipev1.QueueSpec{
 			{Name: "z-queue", Capacity: 0},
 			{Name: "a-queue", Capacity: 256},
 			{Name: "m-queue"},
 		},
-		Stages: []*flowpipev1.Stage{
+		Stages: []*flowpipev1.StageSpec{
 			{Name: "stage-z"},
 			{Name: "stage-a"},
 			{Name: "stage-m"},
@@ -47,5 +47,28 @@ func TestNormalizeSortsAndDefaults(t *testing.T) {
 
 	if got.Stages[0].Name != "stage-a" || got.Stages[1].Name != "stage-m" || got.Stages[2].Name != "stage-z" {
 		t.Fatalf("stages not sorted: %+v", got.Stages)
+	}
+}
+
+func TestNormalizeDoesNotMutateInput(t *testing.T) {
+	spec := &flowpipev1.FlowSpec{
+		Queues: []*flowpipev1.QueueSpec{
+			{Name: "z-queue"},
+			{Name: "a-queue", Capacity: 256},
+		},
+		Stages: []*flowpipev1.StageSpec{
+			{Name: "stage-z"},
+			{Name: "stage-a"},
+		},
+	}
+
+	_ = normalize.Normalize(spec)
+
+	if spec.Queues[0].Name != "z-queue" || spec.Stages[0].Name != "stage-z" {
+		t.Fatalf("input order changed: queues[0]=%q stages[0]=%q",
+			spec.Queues[0].Name, spec.Stages[0].Name)
+	}
+	if spec.Queues[0].Capacity != 0 {
+		t.Fatalf("input capacity defaulted in place: got %d", spec.Queues[0].Capacity)
 	}
 }

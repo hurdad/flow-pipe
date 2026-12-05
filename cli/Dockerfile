@@ -1,7 +1,7 @@
 # --------------------------------------------------
 # Build stage
 # --------------------------------------------------
-FROM golang:1.22-alpine AS build
+FROM golang:1.27-alpine AS build
 
 WORKDIR /src
 
@@ -44,7 +44,7 @@ RUN cd cli && \
 # --------------------------------------------------
 # Runtime stage
 # --------------------------------------------------
-FROM gcr.io/distroless/base-debian13
+FROM gcr.io/distroless/static-debian13:nonroot
 
 WORKDIR /
 

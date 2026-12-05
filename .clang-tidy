@@ -1,0 +1,49 @@
+---
+# clang-tidy configuration for flow-pipe first-party C++ (runtime/, stages/).
+# Enabled via: cmake -DFLOWPIPE_ENABLE_CLANG_TIDY=ON
+#
+# Focus is on checks that find real bugs (lifetime, concurrency, exception
+# safety, performance) rather than style; formatting is handled by clang-format.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-exception-escape,
+  cert-err33-c,
+  cert-err34-c,
+  cert-err52-cpp,
+  cert-err60-cpp,
+  cert-flp30-c,
+  cert-mem57-cpp,
+  cert-oop58-cpp,
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  concurrency-*,
+  -concurrency-mt-unsafe,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  misc-redundant-expression,
+  misc-unconventional-assign-operator,
+  misc-misplaced-const,
+  misc-definitions-in-headers,
+  modernize-use-nullptr,
+  modernize-use-override,
+  performance-*,
+  -performance-enum-size,
+  readability-misleading-indentation,
+  readability-redundant-smartptr-get
+
+# Only report diagnostics from first-party headers (not generated *.pb.h,
+# OpenTelemetry, gRPC, etc.).
+HeaderFilterRegex: '.*/(runtime|stages)/.*\.(h|hpp)$'
+ExcludeHeaderFilterRegex: '.*\.pb\.h$'
+
+WarningsAsErrors: '*'
+
+CheckOptions:
+  - key: bugprone-unused-return-value.AllowCastToVoid
+    value: true
+  - key: performance-unnecessary-value-param.AllowedTypes
+    value: 'std::shared_ptr;std::weak_ptr'
+...

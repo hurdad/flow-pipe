@@ -27,10 +27,10 @@ All build artifacts are produced under the top-level `cmake-build/` directory cr
 
 ### Optional: OpenTelemetry support
 
-To compile with OpenTelemetry exporters, you must initialize the `third_party/opentelemetry-cpp` submodule and configure CMake with `FLOWPIPE_ENABLE_OTEL=ON`:
+To compile with OpenTelemetry exporters, install the system opentelemetry-cpp package (found with `find_package(opentelemetry-cpp CONFIG)`) and configure CMake with `FLOWPIPE_ENABLE_OTEL=ON`. On Ubuntu 26.04:
 
 ```bash
-git submodule update --init --recursive
+sudo apt-get install opentelemetry-cpp-dev
 cmake -S . -B cmake-build -DFLOWPIPE_ENABLE_OTEL=ON
 cmake --build cmake-build --target flow_runtime
 ```

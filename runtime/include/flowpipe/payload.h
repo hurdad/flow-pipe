@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
 namespace flowpipe {
@@ -108,20 +109,22 @@ struct Payload {
 
   PayloadMeta meta;
 
-  constexpr Payload() = default;
+  // Not constexpr: std::shared_ptr is not a literal type in C++20, so clang
+  // rejects these as constexpr outright and GCC warns (-Winvalid-constexpr).
+  Payload() = default;
 
-  constexpr Payload(std::shared_ptr<uint8_t[]> buf, size_t buffer_size, PayloadMeta m = {})
-      : buffer(std::move(buf)), size(buffer_size), meta(m) {}
+  Payload(std::shared_ptr<uint8_t[]> buf, size_t buffer_size, PayloadMeta m = {})
+      : buffer(std::move(buf)), size(buffer_size), meta(std::move(m)) {}
 
-  constexpr const uint8_t* data() const noexcept {
+  const uint8_t* data() const noexcept {
     return buffer.get();
   }
 
-  constexpr uint8_t* data() noexcept {
+  uint8_t* data() noexcept {
     return buffer.get();
   }
 
-  constexpr bool empty() const noexcept {
+  bool empty() const noexcept {
     return buffer == nullptr || size == 0;
   }
 };
