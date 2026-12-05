@@ -29,6 +29,27 @@ const (
 	resourceProfileKey    = "flowpipe.io/resource-profile"
 )
 
+// workloadKind identifies the Kubernetes workload kinds a flow can run as.
+type workloadKind int
+
+const (
+	kindNone workloadKind = iota
+	kindDeployment
+	kindDaemonSet
+	kindJob
+	kindCronJob
+)
+
+// backgroundDelete removes dependents (ReplicaSets, Pods, Jobs) in the
+// background instead of orphaning them (the default for some clients).
+func backgroundDelete() metav1.DeleteOptions {
+	policy := metav1.DeletePropagationBackground
+	return metav1.DeleteOptions{PropagationPolicy: &policy}
+}
+
+// ensureRuntime creates or updates the ConfigMap and workload for spec and
+// removes workloads of other kinds left behind by an earlier execution mode.
+// policy restricts what the spec may request (see RuntimePolicy).
 func ensureRuntime(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -37,6 +58,7 @@ func ensureRuntime(
 	imagePullPolicy corev1.PullPolicy,
 	observabilityEnabled bool,
 	otelEndpoint string,
+	policy RuntimePolicy,
 ) (string, error) {
 	if client == nil {
 		return "", fmt.Errorf("kubernetes client is required for runtime reconciliation")
@@ -55,6 +77,9 @@ func ensureRuntime(
 	if image == "" {
 		return "", fmt.Errorf("runtime image is required for flow %q", spec.Name)
 	}
+	if !policy.imageAllowed(image) {
+		return "", &PolicyError{Flow: spec.Name, Reason: fmt.Sprintf("image %q does not match any allowed image prefix", image)}
+	}
 
 	configMapName := fmt.Sprintf("%s-config", spec.Name)
 	configChecksum, err := applyConfigMap(ctx, client, namespace, configMapName, spec)
@@ -67,29 +92,53 @@ func ensureRuntime(
 		mode = spec.Execution.Mode
 	}
 
-	resourceIntent := (*flowpipev1.Resources)(nil)
-	if spec.Kubernetes != nil {
-		resourceIntent = spec.Kubernetes.Resources
+	params := podTemplateParams{
+		flowName:             spec.Name,
+		configMapName:        configMapName,
+		image:                image,
+		imagePullPolicy:      imagePullPolicy,
+		configChecksum:       configChecksum,
+		observabilityEnabled: observabilityEnabled,
+		otelEndpoint:         otelEndpoint,
+		resources:            spec.GetKubernetes().GetResources(),
+		options:              spec.GetKubernetesOptions(),
+		env:                  spec.GetEnv(),
+		policy:               policy,
+	}
+	options := spec.GetKubernetesOptions()
+
+	var (
+		kind workloadKind
+		name string
+	)
+	switch {
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB && options.GetCron().GetSchedule() != "":
+		params.restartPolicy = restartPolicyFromSpec(spec)
+		kind = kindCronJob
+		name, err = applyCronJob(ctx, client, namespace, spec.Name, params, options.Cron)
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB:
+		params.restartPolicy = restartPolicyFromSpec(spec)
+		kind = kindJob
+		name, err = applyJob(ctx, client, namespace, spec.Name, params)
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING &&
+		options.GetStreamingWorkloadKind() == flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET:
+		kind = kindDaemonSet
+		name, err = applyDaemonSet(ctx, client, namespace, fmt.Sprintf("%s-runtime", spec.Name), params)
+	default:
+		// Streaming (and unspecified) mode runs as a Deployment.
+		kind = kindDeployment
+		name, err = applyDeployment(ctx, client, namespace, fmt.Sprintf("%s-runtime", spec.Name), params)
+	}
+	if err != nil {
+		return name, err
 	}
 
-	switch mode {
-	case flowpipev1.ExecutionMode_EXECUTION_MODE_JOB:
-		options := spec.GetKubernetesOptions()
-		if options != nil && options.Cron != nil && options.Cron.Schedule != "" {
-			return applyCronJob(ctx, client, namespace, spec, configMapName, image, imagePullPolicy, configChecksum, observabilityEnabled, otelEndpoint, resourceIntent, options.Cron)
-		}
-		return applyJob(ctx, client, namespace, spec, configMapName, image, imagePullPolicy, configChecksum, observabilityEnabled, otelEndpoint, resourceIntent)
-	case flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING:
-		workloadName := fmt.Sprintf("%s-runtime", spec.Name)
-		options := spec.GetKubernetesOptions()
-		if options != nil && options.StreamingWorkloadKind == flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET {
-			return applyDaemonSet(ctx, client, namespace, spec.Name, workloadName, configMapName, image, imagePullPolicy, configChecksum, observabilityEnabled, otelEndpoint, resourceIntent, options, spec.GetEnv())
-		}
-		return applyDeployment(ctx, client, namespace, spec.Name, workloadName, configMapName, image, imagePullPolicy, configChecksum, observabilityEnabled, otelEndpoint, resourceIntent, options, spec.GetEnv())
-	default:
-		workloadName := fmt.Sprintf("%s-runtime", spec.Name)
-		return applyDeployment(ctx, client, namespace, spec.Name, workloadName, configMapName, image, imagePullPolicy, configChecksum, observabilityEnabled, otelEndpoint, resourceIntent, spec.GetKubernetesOptions(), spec.GetEnv())
+	// A flow that switched mode (streaming <-> job, Deployment <-> DaemonSet,
+	// Job <-> CronJob) must not keep running its previous workload.
+	if err := deleteWorkloads(ctx, client, namespace, spec.Name, kind); err != nil {
+		return name, err
 	}
+	return name, nil
 }
 
 func applyConfigMap(
@@ -139,78 +188,37 @@ func applyConfigMap(
 	return checksumValue, err
 }
 
+// flowSelector selects a flow's pods. It only uses the reserved flow label,
+// which specs cannot set (see isReservedLabel).
+func flowSelector(flowName string) *metav1.LabelSelector {
+	return &metav1.LabelSelector{
+		MatchLabels: map[string]string{
+			flowLabelKey: flowName,
+		},
+	}
+}
+
 func applyDeployment(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
-	flowName string,
 	name string,
-	configMapName string,
-	image string,
-	imagePullPolicy corev1.PullPolicy,
-	configChecksum string,
-	observabilityEnabled bool,
-	otelEndpoint string,
-	resources *flowpipev1.Resources,
-	options *flowpipev1.KubernetesOptions,
-	env map[string]string,
+	params podTemplateParams,
 ) (string, error) {
 	desired := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
 			Labels: map[string]string{
-				flowLabelKey: flowName,
+				flowLabelKey: params.flowName,
 			},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: int32Ptr(1),
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					flowLabelKey: flowName,
-				},
-			},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						flowLabelKey: flowName,
-					},
-					Annotations: map[string]string{
-						runtimeConfigHashKey: configChecksum,
-					},
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name:            "runtime",
-							Image:           image,
-							ImagePullPolicy: imagePullPolicy,
-							Args:            []string{runtimeConfigPath},
-							Env:             runtimeEnv(observabilityEnabled, otelEndpoint, env),
-							VolumeMounts: []corev1.VolumeMount{
-								{
-									Name:      "flow-config",
-									MountPath: runtimeConfigMountDir,
-								},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "flow-config",
-							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
-								},
-							},
-						},
-					},
-				},
-			},
+			Selector: flowSelector(params.flowName),
+			Template: runtimePodTemplate(params),
 		},
 	}
-	applyResourceIntent(&desired.Spec.Template, resources)
-	applyKubernetesOptions(&desired.Spec.Template, options)
 
 	deployments := client.AppsV1().Deployments(namespace)
 	current, err := deployments.Get(ctx, name, metav1.GetOptions{})
@@ -232,73 +240,22 @@ func applyDaemonSet(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
-	flowName string,
 	name string,
-	configMapName string,
-	image string,
-	imagePullPolicy corev1.PullPolicy,
-	configChecksum string,
-	observabilityEnabled bool,
-	otelEndpoint string,
-	resources *flowpipev1.Resources,
-	options *flowpipev1.KubernetesOptions,
-	env map[string]string,
+	params podTemplateParams,
 ) (string, error) {
 	desired := &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
 			Labels: map[string]string{
-				flowLabelKey: flowName,
+				flowLabelKey: params.flowName,
 			},
 		},
 		Spec: appsv1.DaemonSetSpec{
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					flowLabelKey: flowName,
-				},
-			},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						flowLabelKey: flowName,
-					},
-					Annotations: map[string]string{
-						runtimeConfigHashKey: configChecksum,
-					},
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name:            "runtime",
-							Image:           image,
-							ImagePullPolicy: imagePullPolicy,
-							Args:            []string{runtimeConfigPath},
-							Env:             runtimeEnv(observabilityEnabled, otelEndpoint, env),
-							VolumeMounts: []corev1.VolumeMount{
-								{
-									Name:      "flow-config",
-									MountPath: runtimeConfigMountDir,
-								},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "flow-config",
-							VolumeSource: corev1.VolumeSource{
-								ConfigMap: &corev1.ConfigMapVolumeSource{
-									LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
-								},
-							},
-						},
-					},
-				},
-			},
+			Selector: flowSelector(params.flowName),
+			Template: runtimePodTemplate(params),
 		},
 	}
-	applyResourceIntent(&desired.Spec.Template, resources)
-	applyKubernetesOptions(&desired.Spec.Template, options)
 
 	daemonSets := client.AppsV1().DaemonSets(namespace)
 	current, err := daemonSets.Get(ctx, name, metav1.GetOptions{})
@@ -316,48 +273,32 @@ func applyDaemonSet(
 	return name, err
 }
 
+// applyJob creates the flow's Job. Job pod templates are immutable, so when
+// the flow spec changed (its config checksum differs from the running Job's)
+// the Job is deleted and recreated; an unchanged Job is left alone so a
+// completed run is not repeated.
 func applyJob(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
-	spec *flowpipev1.FlowSpec,
-	configMapName string,
-	image string,
-	imagePullPolicy corev1.PullPolicy,
-	configChecksum string,
-	observabilityEnabled bool,
-	otelEndpoint string,
-	resources *flowpipev1.Resources,
+	name string,
+	params podTemplateParams,
 ) (string, error) {
-	name := spec.Name
-	template := runtimePodTemplate(
-		spec.Name,
-		configMapName,
-		image,
-		imagePullPolicy,
-		configChecksum,
-		observabilityEnabled,
-		otelEndpoint,
-		restartPolicyFromSpec(spec),
-		resources,
-		spec.GetKubernetesOptions(),
-		spec.GetEnv(),
-	)
 	desired := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
 			Labels: map[string]string{
-				flowLabelKey: name,
+				flowLabelKey: params.flowName,
 			},
 		},
 		Spec: batchv1.JobSpec{
-			Template: template,
+			Template: runtimePodTemplate(params),
 		},
 	}
 
 	jobs := client.BatchV1().Jobs(namespace)
-	_, err := jobs.Get(ctx, name, metav1.GetOptions{})
+	current, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			_, err = jobs.Create(ctx, desired, metav1.CreateOptions{})
@@ -365,6 +306,21 @@ func applyJob(
 		return name, err
 	}
 
+	if current.DeletionTimestamp != nil {
+		// A previous replacement is still being deleted; retry later.
+		return name, fmt.Errorf("job %q is still terminating", name)
+	}
+	if current.Spec.Template.Annotations[runtimeConfigHashKey] == params.configChecksum {
+		return name, nil
+	}
+
+	if err := jobs.Delete(ctx, name, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
+		return name, fmt.Errorf("delete outdated job %q: %w", name, err)
+	}
+	if _, err := jobs.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+		// AlreadyExists while the old Job is going away: the retry recreates it.
+		return name, fmt.Errorf("recreate job %q: %w", name, err)
+	}
 	return name, nil
 }
 
@@ -372,43 +328,23 @@ func applyCronJob(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
-	spec *flowpipev1.FlowSpec,
-	configMapName string,
-	image string,
-	imagePullPolicy corev1.PullPolicy,
-	configChecksum string,
-	observabilityEnabled bool,
-	otelEndpoint string,
-	resources *flowpipev1.Resources,
+	name string,
+	params podTemplateParams,
 	cron *flowpipev1.KubernetesCronOptions,
 ) (string, error) {
-	name := spec.Name
-	template := runtimePodTemplate(
-		spec.Name,
-		configMapName,
-		image,
-		imagePullPolicy,
-		configChecksum,
-		observabilityEnabled,
-		otelEndpoint,
-		restartPolicyFromSpec(spec),
-		resources,
-		spec.GetKubernetesOptions(),
-		spec.GetEnv(),
-	)
 	desired := &batchv1.CronJob{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
 			Labels: map[string]string{
-				flowLabelKey: name,
+				flowLabelKey: params.flowName,
 			},
 		},
 		Spec: batchv1.CronJobSpec{
 			Schedule: cron.GetSchedule(),
 			JobTemplate: batchv1.JobTemplateSpec{
 				Spec: batchv1.JobSpec{
-					Template: template,
+					Template: runtimePodTemplate(params),
 				},
 			},
 		},
@@ -448,6 +384,40 @@ func applyCronJob(
 	return name, err
 }
 
+// deleteWorkloads deletes every workload kind of flowName except keep
+// (kindNone deletes all). NotFound is not an error.
+func deleteWorkloads(
+	ctx context.Context,
+	client kubernetes.Interface,
+	namespace string,
+	flowName string,
+	keep workloadKind,
+) error {
+	streamingName := fmt.Sprintf("%s-runtime", flowName)
+	deletes := []struct {
+		kind  workloadKind
+		label string
+		name  string
+		del   func(context.Context, string, metav1.DeleteOptions) error
+	}{
+		{kindDeployment, "deployment", streamingName, client.AppsV1().Deployments(namespace).Delete},
+		{kindDaemonSet, "daemonset", streamingName, client.AppsV1().DaemonSets(namespace).Delete},
+		{kindJob, "job", flowName, client.BatchV1().Jobs(namespace).Delete},
+		{kindCronJob, "cronjob", flowName, client.BatchV1().CronJobs(namespace).Delete},
+	}
+
+	var errs []error
+	for _, d := range deletes {
+		if d.kind == keep {
+			continue
+		}
+		if err := d.del(ctx, d.name, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete %s %q: %w", d.label, d.name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func deleteRuntimeResources(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -462,32 +432,67 @@ func deleteRuntimeResources(
 	}
 
 	var errs []error
-	deploymentName := fmt.Sprintf("%s-runtime", flowName)
-	if err := client.AppsV1().Deployments(namespace).Delete(ctx, deploymentName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("delete deployment %q: %w", deploymentName, err))
-	}
-
-	if err := client.AppsV1().DaemonSets(namespace).Delete(ctx, deploymentName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("delete daemonset %q: %w", deploymentName, err))
-	}
-
-	if err := client.BatchV1().Jobs(namespace).Delete(ctx, flowName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("delete job %q: %w", flowName, err))
-	}
-
-	if err := client.BatchV1().CronJobs(namespace).Delete(ctx, flowName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("delete cronjob %q: %w", flowName, err))
+	if err := deleteWorkloads(ctx, client, namespace, flowName, kindNone); err != nil {
+		errs = append(errs, err.(interface{ Unwrap() []error }).Unwrap()...)
 	}
 
 	configMapName := fmt.Sprintf("%s-config", flowName)
-	if err := client.CoreV1().ConfigMaps(namespace).Delete(ctx, configMapName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	if err := client.CoreV1().ConfigMaps(namespace).Delete(ctx, configMapName, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
 		errs = append(errs, fmt.Errorf("delete configmap %q: %w", configMapName, err))
 	}
 
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+	return errors.Join(errs...)
+}
+
+// listFlowNamesInCluster returns the flow names found on the
+// flowpipe.io/flow-name label of controller-created objects in namespace.
+// Errors listing one kind are collected; the names found are still returned.
+func listFlowNamesInCluster(ctx context.Context, client kubernetes.Interface, namespace string) (map[string]struct{}, error) {
+	opts := metav1.ListOptions{LabelSelector: flowLabelKey}
+	names := map[string]struct{}{}
+	add := func(labels map[string]string) {
+		if name := labels[flowLabelKey]; name != "" {
+			names[name] = struct{}{}
+		}
 	}
-	return nil
+
+	var errs []error
+	if list, err := client.AppsV1().Deployments(namespace).List(ctx, opts); err != nil {
+		errs = append(errs, fmt.Errorf("list deployments: %w", err))
+	} else {
+		for i := range list.Items {
+			add(list.Items[i].Labels)
+		}
+	}
+	if list, err := client.AppsV1().DaemonSets(namespace).List(ctx, opts); err != nil {
+		errs = append(errs, fmt.Errorf("list daemonsets: %w", err))
+	} else {
+		for i := range list.Items {
+			add(list.Items[i].Labels)
+		}
+	}
+	if list, err := client.BatchV1().Jobs(namespace).List(ctx, opts); err != nil {
+		errs = append(errs, fmt.Errorf("list jobs: %w", err))
+	} else {
+		for i := range list.Items {
+			add(list.Items[i].Labels)
+		}
+	}
+	if list, err := client.BatchV1().CronJobs(namespace).List(ctx, opts); err != nil {
+		errs = append(errs, fmt.Errorf("list cronjobs: %w", err))
+	} else {
+		for i := range list.Items {
+			add(list.Items[i].Labels)
+		}
+	}
+	if list, err := client.CoreV1().ConfigMaps(namespace).List(ctx, opts); err != nil {
+		errs = append(errs, fmt.Errorf("list configmaps: %w", err))
+	} else {
+		for i := range list.Items {
+			add(list.Items[i].Labels)
+		}
+	}
+	return names, errors.Join(errs...)
 }
 
 func pullPolicyFromSpec(spec *flowpipev1.FlowSpec) corev1.PullPolicy {
@@ -573,41 +578,50 @@ func runtimeEnv(observabilityEnabled bool, otelEndpoint string, extraEnv map[str
 	return env
 }
 
-func runtimePodTemplate(
-	flowName string,
-	configMapName string,
-	image string,
-	imagePullPolicy corev1.PullPolicy,
-	configChecksum string,
-	observabilityEnabled bool,
-	otelEndpoint string,
-	restartPolicy corev1.RestartPolicy,
-	resources *flowpipev1.Resources,
-	options *flowpipev1.KubernetesOptions,
-	env map[string]string,
-) corev1.PodTemplateSpec {
+// podTemplateParams carries everything needed to build a runtime pod.
+type podTemplateParams struct {
+	flowName             string
+	configMapName        string
+	image                string
+	imagePullPolicy      corev1.PullPolicy
+	configChecksum       string
+	observabilityEnabled bool
+	otelEndpoint         string
+	// restartPolicy is empty for Deployments/DaemonSets (API default Always).
+	restartPolicy corev1.RestartPolicy
+	resources     *flowpipev1.Resources
+	options       *flowpipev1.KubernetesOptions
+	env           map[string]string
+	policy        RuntimePolicy
+}
+
+// runtimePodTemplate builds the pod template shared by every workload kind.
+// The restricted security context is applied last so neither the spec nor
+// any option can weaken it.
+func runtimePodTemplate(p podTemplateParams) corev1.PodTemplateSpec {
 	template := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels: map[string]string{
-				flowLabelKey: flowName,
+				flowLabelKey: p.flowName,
 			},
 			Annotations: map[string]string{
-				runtimeConfigHashKey: configChecksum,
+				runtimeConfigHashKey: p.configChecksum,
 			},
 		},
 		Spec: corev1.PodSpec{
-			RestartPolicy: restartPolicy,
+			RestartPolicy: p.restartPolicy,
 			Containers: []corev1.Container{
 				{
 					Name:            "runtime",
-					Image:           image,
-					ImagePullPolicy: imagePullPolicy,
+					Image:           p.image,
+					ImagePullPolicy: p.imagePullPolicy,
 					Args:            []string{runtimeConfigPath},
-					Env:             runtimeEnv(observabilityEnabled, otelEndpoint, env),
+					Env:             runtimeEnv(p.observabilityEnabled, p.otelEndpoint, p.env),
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      "flow-config",
 							MountPath: runtimeConfigMountDir,
+							ReadOnly:  true,
 						},
 					},
 				},
@@ -617,15 +631,16 @@ func runtimePodTemplate(
 					Name: "flow-config",
 					VolumeSource: corev1.VolumeSource{
 						ConfigMap: &corev1.ConfigMapVolumeSource{
-							LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
+							LocalObjectReference: corev1.LocalObjectReference{Name: p.configMapName},
 						},
 					},
 				},
 			},
 		},
 	}
-	applyResourceIntent(&template, resources)
-	applyKubernetesOptions(&template, options)
+	applyResourceIntent(&template, p.resources)
+	applyKubernetesOptions(&template, p.options, p.policy)
+	applyRestrictedSecurity(&template)
 	return template
 }
 
@@ -642,55 +657,46 @@ func cronConcurrencyPolicyFromSpec(policy flowpipev1.CronConcurrencyPolicy) batc
 	}
 }
 
-func applyKubernetesOptions(template *corev1.PodTemplateSpec, options *flowpipev1.KubernetesOptions) {
-	if template == nil || options == nil {
+// applyKubernetesOptions applies the spec's pod options as filtered by
+// policy: reserved labels/annotations are dropped and the service account,
+// pull secrets and runtime class must be allow-listed (see RuntimePolicy).
+func applyKubernetesOptions(template *corev1.PodTemplateSpec, options *flowpipev1.KubernetesOptions, policy RuntimePolicy) {
+	if template == nil {
 		return
 	}
 
-	if len(options.PodLabels) > 0 {
+	resolved := policy.resolve(options)
+
+	if len(resolved.labels) > 0 {
 		if template.Labels == nil {
 			template.Labels = map[string]string{}
 		}
-		for key, value := range options.PodLabels {
-			if key == flowLabelKey {
-				continue
-			}
+		for key, value := range resolved.labels {
 			template.Labels[key] = value
 		}
 	}
 
-	if len(options.PodAnnotations) > 0 {
+	if len(resolved.annotations) > 0 {
 		if template.Annotations == nil {
 			template.Annotations = map[string]string{}
 		}
-		for key, value := range options.PodAnnotations {
-			if key == runtimeConfigHashKey {
-				continue
-			}
+		for key, value := range resolved.annotations {
 			template.Annotations[key] = value
 		}
 	}
 
-	if options.ServiceAccountName != nil {
-		template.Spec.ServiceAccountName = *options.ServiceAccountName
-	}
-
-	if len(options.ImagePullSecrets) > 0 {
-		secrets := make([]corev1.LocalObjectReference, 0, len(options.ImagePullSecrets))
-		for _, name := range options.ImagePullSecrets {
-			if name == "" {
-				continue
-			}
-			secrets = append(secrets, corev1.LocalObjectReference{Name: name})
-		}
-		template.Spec.ImagePullSecrets = secrets
-	}
-
-	if options.RuntimeClassName != nil {
-		template.Spec.RuntimeClassName = options.RuntimeClassName
-	}
+	template.Spec.ServiceAccountName = resolved.serviceAccount
+	// Runtime pods only get an API token for an explicitly allowed account.
+	template.Spec.AutomountServiceAccountToken = boolPtr(resolved.automountToken)
+	template.Spec.ImagePullSecrets = resolved.pullSecrets
+	template.Spec.RuntimeClassName = resolved.runtimeClass
 }
 
+// applyResourceIntent maps the spec's resource intent onto the runtime
+// container. memory_mb is treated as MiB. Requests are set from the spec;
+// memory is also used as the limit so one flow cannot exhaust a node's
+// memory. CPU is not limited (CPU limits cause throttling; the request
+// already reserves the cores). Without spec values nothing is set.
 func applyResourceIntent(template *corev1.PodTemplateSpec, intent *flowpipev1.Resources) {
 	if template == nil || intent == nil {
 		return
@@ -708,11 +714,14 @@ func applyResourceIntent(template *corev1.PodTemplateSpec, intent *flowpipev1.Re
 	}
 
 	requests := corev1.ResourceList{}
+	limits := corev1.ResourceList{}
 	if intent.CpuCores != nil && *intent.CpuCores > 0 {
 		requests[corev1.ResourceCPU] = *resource.NewQuantity(int64(*intent.CpuCores), resource.DecimalSI)
 	}
 	if intent.MemoryMb != nil && *intent.MemoryMb > 0 {
-		requests[corev1.ResourceMemory] = *resource.NewQuantity(int64(*intent.MemoryMb)*1000*1000, resource.DecimalSI)
+		memory := *resource.NewQuantity(int64(*intent.MemoryMb)*1024*1024, resource.BinarySI)
+		requests[corev1.ResourceMemory] = memory
+		limits[corev1.ResourceMemory] = memory
 	}
 	if len(requests) == 0 {
 		return
@@ -724,6 +733,14 @@ func applyResourceIntent(template *corev1.PodTemplateSpec, intent *flowpipev1.Re
 	}
 	for key, value := range requests {
 		container.Resources.Requests[key] = value
+	}
+	if len(limits) > 0 {
+		if container.Resources.Limits == nil {
+			container.Resources.Limits = corev1.ResourceList{}
+		}
+		for key, value := range limits {
+			container.Resources.Limits[key] = value
+		}
 	}
 }
 

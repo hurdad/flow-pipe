@@ -2,9 +2,14 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 )
+
+// ErrFlowNotFound is returned by UpdateStatus when the flow was deleted, so
+// that a status write racing a delete cannot resurrect the flow's keys.
+var ErrFlowNotFound = errors.New("flow not found")
 
 //
 // Watch types (store-level, not etcd-level)
@@ -24,9 +29,18 @@ type WatchEvent struct {
 }
 
 // WatchStream is a long-lived stream of flow events.
+//
+// The Events channel is closed when the stream ends: on Stop, when the
+// watch context is cancelled, or when the underlying watch fails (e.g. the
+// requested revision was compacted). Err reports why a stream ended on its
+// own; callers must then re-list and start a new watch, since events may
+// have been missed.
 type WatchStream interface {
 	Events() <-chan WatchEvent
 	Stop()
+	// Err returns the error that ended the stream, or nil if it was
+	// stopped/cancelled. Only meaningful once Events is closed.
+	Err() error
 }
 
 //
@@ -34,11 +48,15 @@ type WatchStream interface {
 //
 
 type Store interface {
-	// ListFlows returns all flows (used for initial controller sync).
-	ListFlows(ctx context.Context) ([]*flowpipev1.Flow, error)
+	// ListFlows returns all flows (used for controller sync) together with
+	// the store revision the listing was read at.
+	ListFlows(ctx context.Context) ([]*flowpipev1.Flow, int64, error)
 
-	// WatchFlows watches for changes to flows (desired state).
-	WatchFlows(ctx context.Context) WatchStream
+	// WatchFlows watches for changes to flows (desired state), starting at
+	// fromRevision (inclusive). fromRevision <= 0 watches from "now".
+	// Passing ListFlows' revision + 1 guarantees no event is lost between
+	// the listing and the start of the watch.
+	WatchFlows(ctx context.Context, fromRevision int64) WatchStream
 
 	// GetActiveFlow returns the active FlowSpec and its version.
 	GetActiveFlow(
@@ -46,7 +64,8 @@ type Store interface {
 		name string,
 	) (*flowpipev1.FlowSpec, uint64, error)
 
-	// UpdateStatus updates the controller-owned flow status.
+	// UpdateStatus updates the controller-owned flow status. It returns
+	// ErrFlowNotFound (and writes nothing) if the flow no longer exists.
 	UpdateStatus(
 		ctx context.Context,
 		name string,

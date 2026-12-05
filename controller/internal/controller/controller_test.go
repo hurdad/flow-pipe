@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,10 +36,16 @@ type fakeWatch struct {
 	ch      chan store.WatchEvent
 	stopped chan struct{}
 	once    sync.Once
+	err     error // reported by Err once ch is closed
 }
 
 func (w *fakeWatch) Events() <-chan store.WatchEvent { return w.ch }
 func (w *fakeWatch) Stop()                           { w.once.Do(func() { close(w.stopped) }) }
+func (w *fakeWatch) Err() error                      { return w.err }
+
+func newFakeWatch() *fakeWatch {
+	return &fakeWatch{ch: make(chan store.WatchEvent, 16), stopped: make(chan struct{})}
+}
 
 type fakeStore struct {
 	mu        sync.Mutex
@@ -48,7 +55,11 @@ type fakeStore struct {
 	getCalls  map[string]int
 	statusErr error
 	statuses  map[string]*flowpipev1.FlowStatus
-	watch     *fakeWatch
+	watch     *fakeWatch   // returned by WatchFlows once pending is empty
+	pending   []*fakeWatch // returned (in order) by the first WatchFlows calls
+	rev       int64        // revision reported by ListFlows
+	lists     int
+	watchRevs []int64     // fromRevision of every WatchFlows call
 	notify    chan string // receives the flow name after every GetActiveFlow
 }
 
@@ -57,16 +68,41 @@ func newFakeStore() *fakeStore {
 		active:   map[string][]activeResult{},
 		getCalls: map[string]int{},
 		statuses: map[string]*flowpipev1.FlowStatus{},
-		watch:    &fakeWatch{ch: make(chan store.WatchEvent, 16), stopped: make(chan struct{})},
+		watch:    newFakeWatch(),
 		notify:   make(chan string, 64),
 	}
 }
 
-func (s *fakeStore) ListFlows(context.Context) ([]*flowpipev1.Flow, error) {
-	return s.flows, s.listErr
+func (s *fakeStore) ListFlows(context.Context) ([]*flowpipev1.Flow, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lists++
+	return s.flows, s.rev, s.listErr
 }
 
-func (s *fakeStore) WatchFlows(context.Context) store.WatchStream { return s.watch }
+func (s *fakeStore) WatchFlows(_ context.Context, fromRevision int64) store.WatchStream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watchRevs = append(s.watchRevs, fromRevision)
+	if len(s.pending) > 0 {
+		w := s.pending[0]
+		s.pending = s.pending[1:]
+		return w
+	}
+	return s.watch
+}
+
+func (s *fakeStore) listCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lists
+}
+
+func (s *fakeStore) watchRevisions() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.watchRevs...)
+}
 
 func (s *fakeStore) GetActiveFlow(_ context.Context, name string) (*flowpipev1.FlowSpec, uint64, error) {
 	s.mu.Lock()
@@ -118,8 +154,8 @@ func streamingSpec(name string) *flowpipev1.FlowSpec {
 	}
 }
 
-func newTestController(st store.Store, q WorkQueue, kube *fake.Clientset, workers int) *Controller {
-	return New(st, q, "test", observability.Logger{}, kube, "ns", true, "collector:4317", workers)
+func newTestController(st store.Store, q WorkQueue, kube *fake.Clientset, workers int, opts ...Option) *Controller {
+	return New(st, q, "test", observability.Logger{}, kube, "ns", true, "collector:4317", workers, opts...)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -215,7 +251,7 @@ func TestWorkerRetriesFailedReconcile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	q.Add("flaky")
-	go ctrl.worker(ctx)
+	go ctrl.worker(ctx, q)
 
 	waitFor(t, "retry to succeed", func() bool { return st.status("flaky") != nil })
 	if st.calls("flaky") < 2 {
@@ -234,7 +270,7 @@ func TestWorkerIdlesAfterQueueShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { ctrl.worker(ctx); close(done) }()
+	go func() { ctrl.worker(ctx, q); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -242,18 +278,244 @@ func TestWorkerIdlesAfterQueueShutdown(t *testing.T) {
 	}
 }
 
-func TestRunWatchStopsWhenStreamCloses(t *testing.T) {
+func TestRunWatchRelistsAndRewatchesWhenStreamCloses(t *testing.T) {
 	st := newFakeStore()
-	ctrl := newTestController(st, NewMemoryQueue(), fake.NewSimpleClientset(), 1)
-	close(st.watch.ch)
+	st.rev = 41
+	st.flows = []*flowpipev1.Flow{{Name: "relisted"}}
+	first := newFakeWatch()
+	first.err = errors.New("mvcc: required revision has been compacted")
+	close(first.ch)
+	st.pending = []*fakeWatch{first}
 
+	q := NewMemoryQueue()
+	ctrl := newTestController(st, q, fake.NewSimpleClientset(), 1, WithWatchBackoff(time.Millisecond, 5*time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { ctrl.runWatch(context.Background()); close(done) }()
+	go func() { ctrl.runWatch(ctx, q, 7); close(done) }()
+
+	// First watch starts after the initial listing (rev 7); after it fails
+	// the flows are re-listed (rev 41) and watched again from there.
+	waitFor(t, "re-watch", func() bool { return len(st.watchRevisions()) >= 2 })
+	if got := st.watchRevisions()[:2]; got[0] != 8 || got[1] != 42 {
+		t.Fatalf("watch revisions: %v", got)
+	}
+	if st.listCount() != 1 {
+		t.Fatalf("expected one re-list, got %d", st.listCount())
+	}
+	if q.Len() != 1 {
+		t.Fatalf("re-list must enqueue every flow, queue len %d", q.Len())
+	}
+	select {
+	case <-first.stopped:
+	default:
+		t.Fatal("failed watch not stopped")
+	}
+
+	// Events on the new watch are still processed.
+	st.watch.ch <- store.WatchEvent{Type: store.WatchAdded, Flow: &flowpipev1.Flow{Name: "new"}}
+	waitFor(t, "event after re-watch", func() bool { return q.Len() == 2 })
+
+	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("runWatch did not return when the stream closed")
+		t.Fatal("runWatch did not return on cancel")
 	}
+}
+
+func TestRunWatchRetriesFailedRelist(t *testing.T) {
+	st := newFakeStore()
+	st.listErr = errors.New("etcd down")
+	first := newFakeWatch()
+	close(first.ch) // closed without error: still re-list
+	st.pending = []*fakeWatch{first}
+
+	q := NewMemoryQueue()
+	ctrl := newTestController(st, q, fake.NewSimpleClientset(), 1, WithWatchBackoff(0, 0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ctrl.runWatch(ctx, q, 0); close(done) }()
+
+	waitFor(t, "repeated re-list attempts", func() bool { return st.listCount() >= 3 })
+	if revs := st.watchRevisions(); len(revs) != 1 || revs[0] != 0 {
+		t.Fatalf("must not re-watch before a successful re-list: %v", revs)
+	}
+	st.mu.Lock()
+	st.listErr = nil
+	st.mu.Unlock()
+	waitFor(t, "re-watch after recovery", func() bool { return len(st.watchRevisions()) == 2 })
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runWatch did not return on cancel")
+	}
+}
+
+func TestRunWatchPeriodicResync(t *testing.T) {
+	st := newFakeStore()
+	st.flows = []*flowpipev1.Flow{{Name: "a"}, {Name: "b"}}
+	q := NewMemoryQueue()
+	ctrl := newTestController(st, q, fake.NewSimpleClientset(), 1, WithResyncInterval(20*time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ctrl.runWatch(ctx, q, 3); close(done) }()
+
+	waitFor(t, "periodic resyncs", func() bool { return st.listCount() >= 2 })
+	if q.Len() != 2 {
+		t.Fatalf("resync must enqueue all flows, queue len %d", q.Len())
+	}
+	if revs := st.watchRevisions(); len(revs) != 1 {
+		t.Fatalf("resync must keep the existing watch: %v", revs)
+	}
+	cancel()
+	<-done
+}
+
+func TestRunGarbageCollectsOrphans(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset()
+	// Runtime objects for a flow that no longer exists in the store...
+	if _, err := ensureRuntime(ctx, kube, "ns", streamingSpec("orphan"), "", false, "", RuntimePolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	// ...and for one that does.
+	if _, err := ensureRuntime(ctx, kube, "ns", streamingSpec("kept"), "", false, "", RuntimePolicy{}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newFakeStore()
+	st.flows = []*flowpipev1.Flow{{Name: "kept"}}
+	st.active["kept"] = []activeResult{{spec: streamingSpec("kept"), version: 1}}
+	ctrl := newTestController(st, NewMemoryQueue(), kube, 1)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- ctrl.Run(runCtx) }()
+
+	waitFor(t, "orphan deleted", func() bool {
+		_, err := kube.AppsV1().Deployments("ns").Get(ctx, "orphan-runtime", metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+	if _, err := kube.CoreV1().ConfigMaps("ns").Get(ctx, "orphan-config", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("orphan configmap still present: %v", err)
+	}
+	if _, err := kube.AppsV1().Deployments("ns").Get(ctx, "kept-runtime", metav1.GetOptions{}); err != nil {
+		t.Fatalf("live flow's deployment removed: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnqueueOrphansToleratesListErrors(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	if _, err := ensureRuntime(context.Background(), kube, "ns", streamingSpec("orphan"), "", false, "", RuntimePolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []string{"daemonsets", "jobs", "cronjobs", "configmaps"} {
+		kube.PrependReactor("list", r, failOn("list", r))
+	}
+	q := NewMemoryQueue()
+	c := newTestController(newFakeStore(), q, kube, 1)
+	c.enqueueOrphans(context.Background(), q, map[string]struct{}{})
+	if q.Len() != 1 {
+		t.Fatalf("orphan found via deployments must still be enqueued, len %d", q.Len())
+	}
+
+	// No Kubernetes client: nothing to collect.
+	c.kube = nil
+	c.enqueueOrphans(context.Background(), q, nil)
+}
+
+// Run must work again after a previous Run returned (leader election calls
+// it once per leadership term): each Run gets a fresh queue.
+func TestRunAgainAfterCancelStillReconciles(t *testing.T) {
+	st := newFakeStore()
+	st.flows = []*flowpipev1.Flow{{Name: "f"}}
+	st.active["f"] = []activeResult{{spec: streamingSpec("f"), version: 1}}
+	st.active["later"] = []activeResult{{spec: streamingSpec("later"), version: 2}}
+	ctrl := newTestController(st, NewMemoryQueue(), fake.NewSimpleClientset(), 1)
+
+	runOnce := func(term string, events func()) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- ctrl.Run(ctx) }()
+		events()
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s Run: %v", term, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s Run did not return", term)
+		}
+	}
+
+	runOnce("first", func() {
+		waitFor(t, "first-term reconcile", func() bool { return st.calls("f") >= 1 })
+	})
+	firstQueue := ctrl.currentQueue()
+
+	st.watch = newFakeWatch()
+	runOnce("second", func() {
+		waitFor(t, "second-term seed reconcile", func() bool { return st.calls("f") >= 2 })
+		st.watch.ch <- store.WatchEvent{Type: store.WatchAdded, Flow: &flowpipev1.Flow{Name: "later"}}
+		waitFor(t, "second-term watch reconcile", func() bool { return st.status("later") != nil })
+	})
+	if ctrl.currentQueue() == firstQueue {
+		t.Fatal("second Run must use a fresh queue")
+	}
+}
+
+func TestReconcileTimeout(t *testing.T) {
+	st := newFakeStore()
+	st.active["slow"] = []activeResult{{spec: streamingSpec("slow"), version: 1}}
+	kube := fake.NewSimpleClientset()
+	var sawDeadline bool
+	var mu sync.Mutex
+	c := newTestController(st, NewMemoryQueue(), kube, 1, WithReconcileTimeout(50*time.Millisecond))
+	// Observe the deadline through the store context.
+	c.store = deadlineStore{fakeStore: st, saw: func(ok bool) { mu.Lock(); sawDeadline = ok; mu.Unlock() }}
+	if err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := sawDeadline
+	mu.Unlock()
+	if !got {
+		t.Fatal("reconcile context must carry a deadline")
+	}
+
+	// Disabled: no deadline.
+	c.reconcileTimeout = 0
+	if err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got = sawDeadline
+	mu.Unlock()
+	if got {
+		t.Fatal("timeout 0 must not set a deadline")
+	}
+}
+
+type deadlineStore struct {
+	*fakeStore
+	saw func(bool)
+}
+
+func (d deadlineStore) GetActiveFlow(ctx context.Context, name string) (*flowpipev1.FlowSpec, uint64, error) {
+	_, ok := ctx.Deadline()
+	d.saw(ok)
+	return d.fakeStore.GetActiveFlow(ctx, name)
 }
 
 func TestReconcileErrors(t *testing.T) {
@@ -285,6 +547,34 @@ func TestReconcileErrors(t *testing.T) {
 		c := newTestController(st, NewMemoryQueue(), fake.NewSimpleClientset(), 1)
 		if err := c.reconcile(ctx, "noimage"); err == nil {
 			t.Fatal("expected missing image error")
+		}
+	})
+
+	t.Run("policy rejection sets FAILED status without retry", func(t *testing.T) {
+		st := newFakeStore()
+		st.active["bad"] = []activeResult{{spec: streamingSpec("bad"), version: 4}}
+		kube := fake.NewSimpleClientset()
+		c := newTestController(st, NewMemoryQueue(), kube, 1,
+			WithRuntimePolicy(RuntimePolicy{AllowedImagePrefixes: []string{"ghcr.io/acme/"}}))
+		if err := c.reconcile(ctx, "bad"); err != nil {
+			t.Fatalf("policy rejection must not be retried: %v", err)
+		}
+		got := st.status("bad")
+		if got.GetState() != flowpipev1.FlowState_FLOW_STATE_FAILED || got.GetActiveVersion() != 4 || got.GetMessage() == "" {
+			t.Fatalf("status: %v", got)
+		}
+		if _, err := kube.AppsV1().Deployments("ns").Get(ctx, "bad-runtime", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("rejected flow must not get a deployment: %v", err)
+		}
+	})
+
+	t.Run("status write for deleted flow is retried", func(t *testing.T) {
+		st := newFakeStore()
+		st.active["racing"] = []activeResult{{spec: streamingSpec("racing"), version: 1}}
+		st.statusErr = store.ErrFlowNotFound
+		c := newTestController(st, NewMemoryQueue(), fake.NewSimpleClientset(), 1)
+		if err := c.reconcile(ctx, "racing"); !errors.Is(err, store.ErrFlowNotFound) {
+			t.Fatalf("expected ErrFlowNotFound, got %v", err)
 		}
 	})
 
@@ -395,7 +685,7 @@ func TestDeleteRuntimeResources(t *testing.T) {
 	// Everything exists: all removed.
 	kube := fake.NewSimpleClientset()
 	for _, spec := range []*flowpipev1.FlowSpec{streamingSpec("f")} {
-		if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+		if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -441,9 +731,9 @@ func TestEnsureRuntimeValidation(t *testing.T) {
 			var client = tc.client
 			var err error
 			if client == nil {
-				_, err = ensureRuntime(ctx, nil, "ns", tc.spec, "", false, "")
+				_, err = ensureRuntime(ctx, nil, "ns", tc.spec, "", false, "", RuntimePolicy{})
 			} else {
-				_, err = ensureRuntime(ctx, client, "ns", tc.spec, "", false, "")
+				_, err = ensureRuntime(ctx, client, "ns", tc.spec, "", false, "", RuntimePolicy{})
 			}
 			if err == nil {
 				t.Fatal("expected error")
@@ -459,14 +749,14 @@ func TestEnsureRuntimeDefaultsToDeployment(t *testing.T) {
 	// No Execution at all: streaming default.
 	spec := streamingSpec("nomode")
 	spec.Execution = nil
-	if name, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil || name != "nomode-runtime" {
+	if name, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil || name != "nomode-runtime" {
 		t.Fatalf("nil execution: %q %v", name, err)
 	}
 
 	// Unspecified mode: default branch, still a Deployment.
 	spec = streamingSpec("unspecified")
 	spec.Execution.Mode = flowpipev1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED
-	if name, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil || name != "unspecified-runtime" {
+	if name, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil || name != "unspecified-runtime" {
 		t.Fatalf("unspecified: %q %v", name, err)
 	}
 	if _, err := kube.AppsV1().Deployments("ns").Get(ctx, "unspecified-runtime", metav1.GetOptions{}); err != nil {
@@ -500,7 +790,7 @@ func TestApplyGetErrorsPropagate(t *testing.T) {
 		t.Run(tc.resource, func(t *testing.T) {
 			kube := fake.NewSimpleClientset()
 			kube.PrependReactor("get", tc.resource, failOn("get", tc.resource))
-			if _, err := ensureRuntime(ctx, kube, "ns", tc.spec, "", false, ""); err == nil {
+			if _, err := ensureRuntime(ctx, kube, "ns", tc.spec, "", false, "", RuntimePolicy{}); err == nil {
 				t.Fatal("expected get error to propagate")
 			}
 		})
@@ -513,12 +803,12 @@ func TestApplyDaemonSetUpdatesExisting(t *testing.T) {
 	spec := streamingSpec("ds")
 	spec.KubernetesOptions = &flowpipev1.KubernetesOptions{StreamingWorkloadKind: flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET}
 
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	newImage := "runtime:v2"
 	spec.Kubernetes.Image = &newImage
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	ds, err := kube.AppsV1().DaemonSets("ns").Get(ctx, "ds-runtime", metav1.GetOptions{})
@@ -530,27 +820,147 @@ func TestApplyDaemonSetUpdatesExisting(t *testing.T) {
 	}
 }
 
-func TestApplyJobLeavesExistingJobAlone(t *testing.T) {
+func TestApplyJobRecreatesOnlyWhenSpecChanges(t *testing.T) {
 	ctx := context.Background()
 	kube := fake.NewSimpleClientset()
 	image := "runtime:v1"
 	spec := &flowpipev1.FlowSpec{Name: "job", Kubernetes: &flowpipev1.KubernetesSettings{Image: &image},
 		Execution: &flowpipev1.Execution{Mode: flowpipev1.ExecutionMode_EXECUTION_MODE_JOB}}
 
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
+	countDeletes := func() int {
+		n := 0
+		for _, a := range kube.Actions() {
+			if a.GetVerb() == "delete" && a.GetResource().Resource == "jobs" {
+				if d, ok := a.(k8stesting.DeleteAction); ok && d.GetName() == "job" {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	// Unchanged spec: the Job (possibly completed) is left alone.
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countDeletes(); n != 0 {
+		t.Fatalf("unchanged job must not be deleted, got %d deletes", n)
+	}
+
+	// Changed spec: deleted (background propagation) and recreated.
 	newImage := "runtime:v2"
 	spec.Kubernetes.Image = &newImage
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	job, err := kube.BatchV1().Jobs("ns").Get(ctx, "job", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := job.Spec.Template.Spec.Containers[0].Image; got != image {
-		t.Fatalf("jobs are immutable here; image changed to %q", got)
+	if got := job.Spec.Template.Spec.Containers[0].Image; got != newImage {
+		t.Fatalf("job not recreated with new image, got %q", got)
+	}
+	if n := countDeletes(); n != 1 {
+		t.Fatalf("expected one job delete, got %d", n)
+	}
+	for _, a := range kube.Actions() {
+		if d, ok := a.(k8stesting.DeleteActionImpl); ok && d.GetResource().Resource == "jobs" {
+			if p := d.DeleteOptions.PropagationPolicy; p == nil || *p != metav1.DeletePropagationBackground {
+				t.Fatalf("job delete must use background propagation: %v", p)
+			}
+		}
+	}
+}
+
+func TestApplyJobErrors(t *testing.T) {
+	ctx := context.Background()
+	image := "runtime:v1"
+	newSpec := func(img string) *flowpipev1.FlowSpec {
+		return &flowpipev1.FlowSpec{Name: "job", Kubernetes: &flowpipev1.KubernetesSettings{Image: &img},
+			Execution: &flowpipev1.Execution{Mode: flowpipev1.ExecutionMode_EXECUTION_MODE_JOB}}
+	}
+
+	t.Run("terminating", func(t *testing.T) {
+		now := metav1.Now()
+		kube := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+			Name: "job", Namespace: "ns", DeletionTimestamp: &now, Finalizers: []string{"x"}}})
+		if _, err := ensureRuntime(ctx, kube, "ns", newSpec(image), "", false, "", RuntimePolicy{}); err == nil {
+			t.Fatal("terminating job must be retried later")
+		}
+	})
+
+	for _, verb := range []string{"delete", "create"} {
+		t.Run(verb, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "ns"}})
+			kube.PrependReactor(verb, "jobs", failOn(verb, "jobs"))
+			if _, err := ensureRuntime(ctx, kube, "ns", newSpec(image), "", false, "", RuntimePolicy{}); err == nil {
+				t.Fatalf("%s failure must propagate", verb)
+			}
+		})
+	}
+}
+
+func TestEnsureRuntimeRemovesWorkloadsOfPreviousMode(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset()
+	spec := streamingSpec("switch")
+
+	exists := func(kind string) bool {
+		var err error
+		switch kind {
+		case "deployment":
+			_, err = kube.AppsV1().Deployments("ns").Get(ctx, "switch-runtime", metav1.GetOptions{})
+		case "daemonset":
+			_, err = kube.AppsV1().DaemonSets("ns").Get(ctx, "switch-runtime", metav1.GetOptions{})
+		case "job":
+			_, err = kube.BatchV1().Jobs("ns").Get(ctx, "switch", metav1.GetOptions{})
+		case "cronjob":
+			_, err = kube.BatchV1().CronJobs("ns").Get(ctx, "switch", metav1.GetOptions{})
+		}
+		return err == nil
+	}
+	only := func(want string) {
+		t.Helper()
+		for _, kind := range []string{"deployment", "daemonset", "job", "cronjob"} {
+			if exists(kind) != (kind == want) {
+				t.Fatalf("after switching to %s: %s exists=%v", want, kind, exists(kind))
+			}
+		}
+	}
+	apply := func() {
+		t.Helper()
+		if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	apply()
+	only("deployment")
+
+	spec.KubernetesOptions = &flowpipev1.KubernetesOptions{StreamingWorkloadKind: flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET}
+	apply()
+	only("daemonset")
+
+	spec.Execution.Mode = flowpipev1.ExecutionMode_EXECUTION_MODE_JOB
+	apply()
+	only("job")
+
+	spec.KubernetesOptions.Cron = &flowpipev1.KubernetesCronOptions{Schedule: "* * * * *"}
+	apply()
+	only("cronjob")
+
+	spec.Execution.Mode = flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING
+	spec.KubernetesOptions = nil
+	apply()
+	only("deployment")
+
+	// A failing delete of the stale kind is reported.
+	kube.PrependReactor("delete", "cronjobs", failOn("delete", "cronjobs"))
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err == nil {
+		t.Fatal("expected stale workload delete error")
 	}
 }
 
@@ -577,7 +987,7 @@ func TestApplyCronJobOptionsAndUpdate(t *testing.T) {
 		}},
 	}
 
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	cj, err := kube.BatchV1().CronJobs("ns").Get(ctx, "cron", metav1.GetOptions{})
@@ -592,7 +1002,7 @@ func TestApplyCronJobOptionsAndUpdate(t *testing.T) {
 	}
 
 	spec.KubernetesOptions.Cron.Schedule = "0 * * * *"
-	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, ""); err != nil {
+	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	cj, _ = kube.BatchV1().CronJobs("ns").Get(ctx, "cron", metav1.GetOptions{})
@@ -616,16 +1026,16 @@ func TestCronConcurrencyPolicyFromSpec(t *testing.T) {
 }
 
 func TestApplyKubernetesOptionsEdgeCases(t *testing.T) {
-	applyKubernetesOptions(nil, &flowpipev1.KubernetesOptions{}) // no panic
+	applyKubernetesOptions(nil, &flowpipev1.KubernetesOptions{}, RuntimePolicy{}) // no panic
 
-	tmpl := runtimePodTemplate("f", "cm", "img", "", "sum", false, "", "", nil, nil, nil)
+	tmpl := runtimePodTemplate(podTemplateParams{flowName: "f", configMapName: "cm", image: "img", configChecksum: "sum"})
 	tmpl.Labels = nil
 	tmpl.Annotations = nil
 	applyKubernetesOptions(&tmpl, &flowpipev1.KubernetesOptions{
 		PodLabels:        map[string]string{flowLabelKey: "spoofed", "team": "data"},
 		PodAnnotations:   map[string]string{runtimeConfigHashKey: "spoofed", "note": "x"},
 		ImagePullSecrets: []string{"", "regcred"},
-	})
+	}, RuntimePolicy{AllowedImagePullSecrets: []string{"regcred"}})
 	if _, ok := tmpl.Labels[flowLabelKey]; ok || tmpl.Labels["team"] != "data" {
 		t.Fatalf("labels: %v", tmpl.Labels)
 	}
@@ -641,7 +1051,7 @@ func TestApplyResourceIntentEdgeCases(t *testing.T) {
 	applyResourceIntent(nil, &flowpipev1.Resources{}) // no panic
 
 	profile := "large"
-	tmpl := runtimePodTemplate("f", "cm", "img", "", "sum", false, "", "", nil, nil, nil)
+	tmpl := runtimePodTemplate(podTemplateParams{flowName: "f", configMapName: "cm", image: "img", configChecksum: "sum"})
 	tmpl.Annotations = nil
 	applyResourceIntent(&tmpl, &flowpipev1.Resources{Profile: &profile})
 	if tmpl.Annotations[resourceProfileKey] != "large" {
@@ -652,7 +1062,7 @@ func TestApplyResourceIntentEdgeCases(t *testing.T) {
 	}
 
 	cpu := uint32(2)
-	empty := runtimePodTemplate("f", "cm", "img", "", "sum", false, "", "", nil, nil, nil)
+	empty := runtimePodTemplate(podTemplateParams{flowName: "f", configMapName: "cm", image: "img", configChecksum: "sum"})
 	empty.Spec.Containers = nil
 	applyResourceIntent(&empty, &flowpipev1.Resources{CpuCores: &cpu}) // no containers: no panic
 	if empty.Spec.Containers != nil {

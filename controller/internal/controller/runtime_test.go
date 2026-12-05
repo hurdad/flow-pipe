@@ -36,6 +36,7 @@ func TestEnsureRuntimeCreatesDeployment(t *testing.T) {
 		corev1.PullIfNotPresent,
 		true,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -96,6 +97,7 @@ func TestEnsureRuntimeCreatesDaemonSet(t *testing.T) {
 		corev1.PullIfNotPresent,
 		true,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -139,6 +141,7 @@ func TestEnsureRuntimeCreatesJob(t *testing.T) {
 		corev1.PullIfNotPresent,
 		true,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -191,6 +194,7 @@ func TestEnsureRuntimeCreatesCronJob(t *testing.T) {
 		corev1.PullIfNotPresent,
 		true,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -253,6 +257,11 @@ func TestEnsureRuntimeAppliesKubernetesOptions(t *testing.T) {
 		corev1.PullIfNotPresent,
 		false,
 		otelEndpoint,
+		RuntimePolicy{
+			AllowedServiceAccounts:  []string{serviceAccount},
+			AllowedImagePullSecrets: []string{"regcred"},
+			AllowedRuntimeClasses:   []string{"*"},
+		},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -277,6 +286,9 @@ func TestEnsureRuntimeAppliesKubernetesOptions(t *testing.T) {
 	}
 	if deploy.Spec.Template.Spec.RuntimeClassName == nil || *deploy.Spec.Template.Spec.RuntimeClassName != runtimeClass {
 		t.Fatalf("expected runtime class %q, got %v", runtimeClass, deploy.Spec.Template.Spec.RuntimeClassName)
+	}
+	if tok := deploy.Spec.Template.Spec.AutomountServiceAccountToken; tok == nil || !*tok {
+		t.Fatalf("an allowed, requested service account keeps its token: %v", tok)
 	}
 	if got := deploy.Spec.Template.Labels[flowLabelKey]; got != "noop-options" {
 		t.Fatalf("expected flow label to be preserved, got %q", got)
@@ -356,6 +368,7 @@ func TestEnsureRuntimeUpdatesDeployment(t *testing.T) {
 		corev1.PullIfNotPresent,
 		true,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -418,6 +431,7 @@ func TestEnsureRuntimeAppliesResourceIntent(t *testing.T) {
 		corev1.PullIfNotPresent,
 		false,
 		otelEndpoint,
+		RuntimePolicy{},
 	)
 	if err != nil {
 		t.Fatalf("ensureRuntime error: %v", err)
@@ -435,8 +449,16 @@ func TestEnsureRuntimeAppliesResourceIntent(t *testing.T) {
 	if got := requests.Cpu().String(); got != "2" {
 		t.Fatalf("expected cpu request 2, got %q", got)
 	}
-	if got := requests.Memory().String(); got != "256M" {
-		t.Fatalf("expected memory request 256M, got %q", got)
+	// memory_mb is MiB; memory is also limited, CPU is not.
+	if got := requests.Memory().String(); got != "256Mi" {
+		t.Fatalf("expected memory request 256Mi, got %q", got)
+	}
+	limits := deploy.Spec.Template.Spec.Containers[0].Resources.Limits
+	if got := limits.Memory().String(); got != "256Mi" {
+		t.Fatalf("expected memory limit 256Mi, got %q", got)
+	}
+	if _, ok := limits[corev1.ResourceCPU]; ok {
+		t.Fatalf("cpu must not be limited: %v", limits)
 	}
 	if got := deploy.Spec.Template.Annotations["flowpipe.io/resource-profile"]; got != profile {
 		t.Fatalf("expected resource profile annotation %q, got %q", profile, got)

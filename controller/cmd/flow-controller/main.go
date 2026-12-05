@@ -136,7 +136,14 @@ func run(ctx context.Context, cfg config.Config, d deps) error {
 		cfg.ObservabilityEnabled,
 		cfg.OTLPEndpoint,
 		cfg.WorkerCount,
+		controller.WithRuntimePolicy(runtimePolicy(cfg)),
+		controller.WithResyncInterval(cfg.ResyncInterval),
+		controller.WithReconcileTimeout(cfg.ReconcileTimeout),
 	)
+	if len(cfg.RuntimeAllowedImagePrefixes) == 0 {
+		logger.Warn(ctx, "no runtime image allow-list configured; flows may run any image",
+			slog.String("flag", "-runtime-allowed-image-prefixes"))
+	}
 
 	logger.Info(ctx, "flow-controller starting")
 
@@ -157,6 +164,22 @@ func run(ctx context.Context, cfg config.Config, d deps) error {
 	return nil
 }
 
+// runtimePolicy maps the runtime allow-list settings onto the controller's
+// RuntimePolicy.
+func runtimePolicy(cfg config.Config) controller.RuntimePolicy {
+	return controller.RuntimePolicy{
+		AllowedServiceAccounts:  cfg.RuntimeAllowedServiceAccounts,
+		DefaultServiceAccount:   cfg.RuntimeDefaultServiceAccount,
+		AllowedImagePrefixes:    cfg.RuntimeAllowedImagePrefixes,
+		AllowedImagePullSecrets: cfg.RuntimeAllowedImagePullSecrets,
+		AllowedRuntimeClasses:   cfg.RuntimeAllowedRuntimeClasses,
+	}
+}
+
+// runWithLeaderElection runs ctrl only while this instance holds the lease.
+// Every leadership term calls ctrl.Run again; the controller starts each Run
+// with a fresh work queue, so it keeps reconciling after a lost lease is
+// regained.
 func runWithLeaderElection(
 	ctx context.Context,
 	cfg config.Config,

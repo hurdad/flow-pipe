@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"google.golang.org/protobuf/proto"
@@ -101,9 +103,16 @@ func TestEtcdStoreListAndGet(t *testing.T) {
 	put(t, raw, activeKey("corrupt"), "1")
 	put(t, raw, versionSpecKey("corrupt", 1), "\xff\xff\xff")
 
-	flows, err := st.ListFlows(ctx)
+	last, err := raw.Get(ctx, "any-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flows, rev, err := st.ListFlows(ctx)
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
+	}
+	if rev != last.Header.Revision {
+		t.Fatalf("ListFlows revision: got %d want %d", rev, last.Header.Revision)
 	}
 	var names []string
 	for _, f := range flows {
@@ -153,6 +162,16 @@ func TestEtcdStoreUpdateStatus(t *testing.T) {
 	}
 
 	want := &flowpipev1.FlowStatus{State: flowpipev1.FlowState_FLOW_STATE_DEPLOYING, Message: "ok", ActiveVersion: 3}
+
+	// No active pointer (flow deleted): nothing is written.
+	if err := st.UpdateStatus(ctx, "alpha", want); !errors.Is(err, ErrFlowNotFound) {
+		t.Fatalf("UpdateStatus on deleted flow: got %v, want ErrFlowNotFound", err)
+	}
+	if resp, err := raw.Get(ctx, statusKey("alpha")); err != nil || len(resp.Kvs) != 0 {
+		t.Fatalf("status must not be recreated for a deleted flow: %v %v", resp, err)
+	}
+
+	put(t, raw, activeKey("alpha"), "3")
 	if err := st.UpdateStatus(ctx, "alpha", want); err != nil {
 		t.Fatalf("UpdateStatus: %v", err)
 	}
@@ -175,7 +194,7 @@ func TestEtcdStoreWatchFlows(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	w := st.WatchFlows(ctx)
+	w := st.WatchFlows(ctx, 0)
 
 	next := func() WatchEvent {
 		t.Helper()
@@ -219,12 +238,107 @@ func TestEtcdStoreWatchFlows(t *testing.T) {
 		select {
 		case _, ok := <-w.Events():
 			if !ok {
+				if err := w.Err(); err != nil {
+					t.Fatalf("Stop must not report an error, got %v", err)
+				}
 				return
 			}
 		case <-deadline:
 			t.Fatal("events channel not closed after Stop")
 		}
 	}
+}
+
+// drainUntilClosed reads w until its events channel closes.
+func drainUntilClosed(t *testing.T, w WatchStream) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case _, ok := <-w.Events():
+			if !ok {
+				return
+			}
+		case <-deadline:
+			t.Fatal("events channel not closed")
+		}
+	}
+}
+
+func TestEtcdStoreWatchFromRevisionReplaysMissedEvents(t *testing.T) {
+	st, raw := newTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_, rev, err := st.ListFlows(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Written after the listing but before the watch starts: must not be lost.
+	putSpec(t, raw, "late", 1, &flowpipev1.FlowSpec{Name: "late", Version: 1})
+	put(t, raw, activeKey("late"), "1")
+
+	w := st.WatchFlows(ctx, rev+1)
+	defer w.Stop()
+	select {
+	case ev := <-w.Events():
+		if ev.Type != WatchAdded || ev.Flow.Name != "late" {
+			t.Fatalf("replayed event: %+v", ev)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("event between list and watch was lost")
+	}
+}
+
+func TestEtcdStoreWatchCompactedRevision(t *testing.T) {
+	st, raw := newTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	put(t, raw, "/other/a", "1")
+	put(t, raw, "/other/b", "2")
+	resp, err := raw.Put(ctx, "/other/c", "3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Compact(ctx, resp.Header.Revision); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	// Watching from a compacted revision ends the stream with an error.
+	w := st.WatchFlows(ctx, 1)
+	drainUntilClosed(t, w)
+	if !errors.Is(w.Err(), rpctypes.ErrCompacted) {
+		t.Fatalf("expected compaction error, got %v", w.Err())
+	}
+}
+
+func TestEtcdStoreWatchReportsClosedClient(t *testing.T) {
+	st, _ := newTestStore(t)
+	w := st.WatchFlows(context.Background(), 0)
+	_ = st.Close()
+	drainUntilClosed(t, w)
+	if w.Err() == nil {
+		t.Fatal("expected an error when the client closes under the watch")
+	}
+}
+
+func TestEtcdStoreWatchStopUnblocksSlowConsumer(t *testing.T) {
+	st, raw := newTestStore(t)
+	w := st.WatchFlows(context.Background(), 0)
+
+	// Fill the buffered channel and more without reading it.
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("f%d", i)
+		putSpec(t, raw, name, 1, &flowpipev1.FlowSpec{Name: name, Version: 1})
+		put(t, raw, activeKey(name), "1")
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	// The forwarder must exit (and close the channel) even though nobody reads.
+	w.Stop()
+	drainUntilClosed(t, w)
 }
 
 func TestEtcdStoreErrorsAfterClose(t *testing.T) {
@@ -235,7 +349,7 @@ func TestEtcdStoreErrorsAfterClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if _, err := st.ListFlows(ctx); err == nil {
+	if _, _, err := st.ListFlows(ctx); err == nil {
 		t.Fatal("ListFlows after Close: expected error")
 	}
 	if _, _, err := st.GetActiveFlow(ctx, "x"); err == nil {

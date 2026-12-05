@@ -58,7 +58,49 @@ func load(fs *flag.FlagSet, args []string) Config {
 				"FLOW_PIPE_RUNTIME_NAMESPACE",
 				envOrDefault("POD_NAMESPACE", "default"),
 			),
-			"namespace for runtime workloads",
+			"namespace for runtime workloads (env FLOW_PIPE_RUNTIME_NAMESPACE; defaults to POD_NAMESPACE, then \"default\")",
+		)
+
+		runtimeAllowedServiceAccounts = fs.String(
+			"runtime-allowed-service-accounts",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS", ""),
+			"comma-separated service accounts flow specs may request; empty ignores spec serviceAccountName, \"*\" allows any",
+		)
+
+		runtimeDefaultServiceAccount = fs.String(
+			"runtime-default-service-account",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT", ""),
+			"service account for runtime pods that request none or a disallowed one (empty: namespace default)",
+		)
+
+		runtimeAllowedImagePrefixes = fs.String(
+			"runtime-allowed-image-prefixes",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES", ""),
+			"comma-separated prefixes runtime images must match (empty: any image)",
+		)
+
+		runtimeAllowedImagePullSecrets = fs.String(
+			"runtime-allowed-image-pull-secrets",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS", ""),
+			"comma-separated image pull secrets flow specs may reference (empty: none, \"*\": any)",
+		)
+
+		runtimeAllowedRuntimeClasses = fs.String(
+			"runtime-allowed-runtime-classes",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES", ""),
+			"comma-separated runtime classes flow specs may select (empty: none, \"*\": any)",
+		)
+
+		resyncInterval = fs.Duration(
+			"resync-interval",
+			envDurationOrDefault("FLOW_CONTROLLER_RESYNC_INTERVAL", 10*time.Minute),
+			"interval between full resyncs of all flows (0 disables)",
+		)
+
+		reconcileTimeout = fs.Duration(
+			"reconcile-timeout",
+			envDurationOrDefault("FLOW_CONTROLLER_RECONCILE_TIMEOUT", 60*time.Second),
+			"timeout for a single flow reconcile (0 disables)",
 		)
 
 		leaderElectionEnabled = fs.Bool(
@@ -106,18 +148,25 @@ func load(fs *flag.FlagSet, args []string) Config {
 	}
 
 	return Config{
-		EtcdEndpoints:               splitComma(*etcdURLs),
-		OTLPEndpoint:                *otelEndpoint,
-		ServiceName:                 *serviceName,
-		RuntimeNamespace:            *runtimeNamespace,
-		ObservabilityEnabled:        *observabilityEnabled,
-		LogLevel:                    *logLevel,
-		WorkerCount:                 workers,
-		LeaderElectionEnabled:       *leaderElectionEnabled,
-		LeaderElectionName:          *leaderElectionName,
-		LeaderElectionNamespace:     *leaderElectionNamespace,
-		LeaderElectionLeaseDuration: *leaderElectionLeaseDuration,
-		LeaderElectionRenewDeadline: *leaderElectionRenewDeadline,
-		LeaderElectionRetryPeriod:   *leaderElectionRetryPeriod,
+		EtcdEndpoints:                  splitComma(*etcdURLs),
+		OTLPEndpoint:                   *otelEndpoint,
+		ServiceName:                    *serviceName,
+		RuntimeNamespace:               *runtimeNamespace,
+		RuntimeAllowedServiceAccounts:  splitComma(*runtimeAllowedServiceAccounts),
+		RuntimeDefaultServiceAccount:   *runtimeDefaultServiceAccount,
+		RuntimeAllowedImagePrefixes:    splitComma(*runtimeAllowedImagePrefixes),
+		RuntimeAllowedImagePullSecrets: splitComma(*runtimeAllowedImagePullSecrets),
+		RuntimeAllowedRuntimeClasses:   splitComma(*runtimeAllowedRuntimeClasses),
+		ResyncInterval:                 *resyncInterval,
+		ReconcileTimeout:               *reconcileTimeout,
+		ObservabilityEnabled:           *observabilityEnabled,
+		LogLevel:                       *logLevel,
+		WorkerCount:                    workers,
+		LeaderElectionEnabled:          *leaderElectionEnabled,
+		LeaderElectionName:             *leaderElectionName,
+		LeaderElectionNamespace:        *leaderElectionNamespace,
+		LeaderElectionLeaseDuration:    *leaderElectionLeaseDuration,
+		LeaderElectionRenewDeadline:    *leaderElectionRenewDeadline,
+		LeaderElectionRetryPeriod:      *leaderElectionRetryPeriod,
 	}
 }

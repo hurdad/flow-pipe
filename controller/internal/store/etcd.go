@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
@@ -133,15 +135,19 @@ func buildWatchEvent(
 // List flows (initial controller sync)
 // ============================================================
 
-func (s *EtcdStore) ListFlows(ctx context.Context) ([]*flowpipev1.Flow, error) {
+// ListFlows returns every flow with a readable active spec and the etcd
+// revision of the listing. Watching from that revision + 1 picks up every
+// change made after the listing was taken.
+func (s *EtcdStore) ListFlows(ctx context.Context) ([]*flowpipev1.Flow, int64, error) {
 	resp, err := s.cli.Get(
 		ctx,
 		rootPrefix+"/",
 		clientv3.WithPrefix(),
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	rev := resp.Header.GetRevision()
 
 	flows := map[string]*flowpipev1.Flow{}
 
@@ -160,7 +166,9 @@ func (s *EtcdStore) ListFlows(ctx context.Context) ([]*flowpipev1.Flow, error) {
 			continue
 		}
 
-		specResp, err := s.cli.Get(ctx, versionSpecKey(name, version))
+		// Read the spec at the listing revision so the result is one
+		// consistent snapshot.
+		specResp, err := s.cli.Get(ctx, versionSpecKey(name, version), clientv3.WithRev(rev))
 		if err != nil || len(specResp.Kvs) == 0 {
 			continue
 		}
@@ -181,7 +189,7 @@ func (s *EtcdStore) ListFlows(ctx context.Context) ([]*flowpipev1.Flow, error) {
 		out = append(out, f)
 	}
 
-	return out, nil
+	return out, rev, nil
 }
 
 // ============================================================
@@ -191,6 +199,9 @@ func (s *EtcdStore) ListFlows(ctx context.Context) ([]*flowpipev1.Flow, error) {
 type etcdWatchStream struct {
 	ch     chan WatchEvent
 	cancel context.CancelFunc
+
+	mu  sync.Mutex
+	err error
 }
 
 func (w *etcdWatchStream) Events() <-chan WatchEvent {
@@ -201,36 +212,81 @@ func (w *etcdWatchStream) Stop() {
 	w.cancel()
 }
 
-func (s *EtcdStore) WatchFlows(ctx context.Context) WatchStream {
+func (w *etcdWatchStream) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+func (w *etcdWatchStream) setErr(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.err = err
+}
+
+// errWatchClosed reports a watch channel that closed without an error from
+// etcd and without the caller cancelling it (e.g. the client was closed).
+var errWatchClosed = errors.New("etcd watch channel closed")
+
+func (s *EtcdStore) WatchFlows(ctx context.Context, fromRevision int64) WatchStream {
 	ctx, cancel := context.WithCancel(ctx)
 
 	out := make(chan WatchEvent, 16)
+	stream := &etcdWatchStream{
+		ch:     out,
+		cancel: cancel,
+	}
 
+	opts := []clientv3.OpOption{clientv3.WithPrefix()}
+	if fromRevision > 0 {
+		opts = append(opts, clientv3.WithRev(fromRevision))
+	}
+
+	// WithRequireLeader makes a member that lost its leader close the watch
+	// instead of silently delivering nothing.
 	watchCh := s.cli.Watch(
-		ctx,
+		clientv3.WithRequireLeader(ctx),
 		rootPrefix+"/",
-		clientv3.WithPrefix(),
+		opts...,
 	)
 
 	go func() {
 		defer close(out)
+		// Cancelling also releases the etcd watcher if we exit early.
+		defer cancel()
 
 		for wr := range watchCh {
+			// Err covers compaction (CompactRevision != 0), server-side
+			// cancellation and leader loss. The caller must re-list.
+			if err := wr.Err(); err != nil {
+				stream.setErr(err)
+				return
+			}
+			if wr.Canceled {
+				stream.setErr(fmt.Errorf("etcd watch canceled"))
+				return
+			}
 			for _, ev := range wr.Events {
 				event, ok := buildWatchEvent(ctx, ev, s.GetActiveFlow)
 				if !ok {
 					continue
 				}
 
-				out <- event
+				// Never block forever on a consumer that went away.
+				select {
+				case out <- event:
+				case <-ctx.Done():
+					return
+				}
 			}
+		}
+
+		if ctx.Err() == nil {
+			stream.setErr(errWatchClosed)
 		}
 	}()
 
-	return &etcdWatchStream{
-		ch:     out,
-		cancel: cancel,
-	}
+	return stream
 }
 
 // ============================================================
@@ -290,6 +346,17 @@ func (s *EtcdStore) UpdateStatus(
 		return err
 	}
 
-	_, err = s.cli.Put(ctx, statusKey(name), string(data))
-	return err
+	// Only write the status while the flow's active pointer exists, so a
+	// reconcile racing a delete cannot recreate /status for a deleted flow.
+	resp, err := s.cli.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(activeKey(name)), ">", 0)).
+		Then(clientv3.OpPut(statusKey(name), string(data))).
+		Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return ErrFlowNotFound
+	}
+	return nil
 }

@@ -13,8 +13,34 @@ type Config struct {
 	// Logical service name used in observability signals
 	ServiceName string
 
-	// Namespace for runtime workloads.
+	// Namespace for runtime workloads. Defaults to the controller's own
+	// namespace (POD_NAMESPACE) for compatibility; set it to run flows in a
+	// separate namespace.
 	RuntimeNamespace string
+
+	// Service accounts a flow spec may request for its runtime pods.
+	// Empty: spec serviceAccountName is ignored. "*" allows any.
+	RuntimeAllowedServiceAccounts []string
+
+	// Service account for runtime pods that request none (or a disallowed
+	// one). Empty: the namespace's default service account.
+	RuntimeDefaultServiceAccount string
+
+	// Image prefixes runtime images must match. Empty: any image.
+	RuntimeAllowedImagePrefixes []string
+
+	// Image pull secrets a flow spec may reference. Empty: none.
+	RuntimeAllowedImagePullSecrets []string
+
+	// Runtime classes a flow spec may select. Empty: none.
+	RuntimeAllowedRuntimeClasses []string
+
+	// Interval between full resyncs (re-enqueue every flow and collect
+	// orphaned runtime objects). 0 disables periodic resync.
+	ResyncInterval time.Duration
+
+	// Upper bound for a single reconcile. 0 disables the bound.
+	ReconcileTimeout time.Duration
 
 	// Whether observability exporters should be enabled
 	ObservabilityEnabled bool

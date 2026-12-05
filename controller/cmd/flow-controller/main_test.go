@@ -15,8 +15,10 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/hurdad/flow-pipe/controller/internal/config"
 	"github.com/hurdad/flow-pipe/controller/internal/store"
@@ -26,6 +28,7 @@ type stubWatch struct{ ch chan store.WatchEvent }
 
 func (w stubWatch) Events() <-chan store.WatchEvent { return w.ch }
 func (w stubWatch) Stop()                           {}
+func (w stubWatch) Err() error                      { return nil }
 
 type stubStore struct {
 	listErr error
@@ -33,11 +36,11 @@ type stubStore struct {
 	closed  atomic.Bool
 }
 
-func (s *stubStore) ListFlows(context.Context) ([]*flowpipev1.Flow, error) {
+func (s *stubStore) ListFlows(context.Context) ([]*flowpipev1.Flow, int64, error) {
 	s.lists.Add(1)
-	return nil, s.listErr
+	return nil, 1, s.listErr
 }
-func (s *stubStore) WatchFlows(context.Context) store.WatchStream {
+func (s *stubStore) WatchFlows(context.Context, int64) store.WatchStream {
 	return stubWatch{ch: make(chan store.WatchEvent)}
 }
 func (s *stubStore) GetActiveFlow(context.Context, string) (*flowpipev1.FlowSpec, uint64, error) {
@@ -132,6 +135,54 @@ func TestRunWithLeaderElectionAcquiresLease(t *testing.T) {
 	cancel()
 	if err := await(t, done); err != nil {
 		t.Fatalf("run: %v", err)
+	}
+}
+
+// Losing the lease stops the controller; regaining it must start it again
+// (each term runs the controller on a fresh queue).
+func TestRunWithLeaderElectionRestartsControllerAfterLeaseLoss(t *testing.T) {
+	st := &stubStore{}
+	kube := fake.NewSimpleClientset()
+	var failLease atomic.Bool
+	kube.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failLease.Load() {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	cfg := baseConfig()
+	cfg.LeaderElectionEnabled = true
+	t.Setenv("POD_NAME", "controller-0")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runAsync(ctx, cfg, testDeps(st, kube))
+
+	waitUntil(t, "first leadership term", func() bool { return st.lists.Load() == 1 })
+
+	// Renewals fail past the renew deadline: leadership is lost.
+	failLease.Store(true)
+	time.Sleep(2 * cfg.LeaderElectionLeaseDuration)
+	failLease.Store(false)
+
+	waitUntil(t, "second leadership term", func() bool { return st.lists.Load() >= 2 })
+
+	cancel()
+	if err := await(t, done); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+}
+
+func TestRuntimePolicyFromConfig(t *testing.T) {
+	cfg := baseConfig()
+	cfg.RuntimeAllowedServiceAccounts = []string{"sa"}
+	cfg.RuntimeDefaultServiceAccount = "def"
+	cfg.RuntimeAllowedImagePrefixes = []string{"img/"}
+	cfg.RuntimeAllowedImagePullSecrets = []string{"sec"}
+	cfg.RuntimeAllowedRuntimeClasses = []string{"rc"}
+	p := runtimePolicy(cfg)
+	if p.AllowedServiceAccounts[0] != "sa" || p.DefaultServiceAccount != "def" || p.AllowedImagePrefixes[0] != "img/" ||
+		p.AllowedImagePullSecrets[0] != "sec" || p.AllowedRuntimeClasses[0] != "rc" {
+		t.Fatalf("policy: %+v", p)
 	}
 }
 

@@ -22,6 +22,10 @@ func TestLoadDefaults(t *testing.T) {
 		"FLOW_CONTROLLER_LEADER_ELECTION_ENABLED", "FLOW_CONTROLLER_LEADER_ELECTION_NAMESPACE",
 		"FLOW_CONTROLLER_LEADER_ELECTION_NAME", "FLOW_CONTROLLER_LEADER_ELECTION_LEASE_DURATION",
 		"FLOW_CONTROLLER_LEADER_ELECTION_RENEW_DEADLINE", "FLOW_CONTROLLER_LEADER_ELECTION_RETRY_PERIOD",
+		"FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS", "FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT",
+		"FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES", "FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS",
+		"FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES", "FLOW_CONTROLLER_RESYNC_INTERVAL",
+		"FLOW_CONTROLLER_RECONCILE_TIMEOUT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -41,6 +45,13 @@ func TestLoadDefaults(t *testing.T) {
 		LeaderElectionLeaseDuration: 30 * time.Second,
 		LeaderElectionRenewDeadline: 20 * time.Second,
 		LeaderElectionRetryPeriod:   5 * time.Second,
+		// Restrictive runtime policy by default.
+		RuntimeAllowedServiceAccounts:  []string{},
+		RuntimeAllowedImagePrefixes:    []string{},
+		RuntimeAllowedImagePullSecrets: []string{},
+		RuntimeAllowedRuntimeClasses:   []string{},
+		ResyncInterval:                 10 * time.Minute,
+		ReconcileTimeout:               60 * time.Second,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("defaults mismatch\n got: %+v\nwant: %+v", got, want)
@@ -147,5 +158,32 @@ func TestSplitComma(t *testing.T) {
 	}
 	if got := splitComma("a,,b,"); !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestLoadRuntimePolicyAndTimings(t *testing.T) {
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS", "flow-runner, batch-runner")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT", "flow-default")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES", "ghcr.io/acme/")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS", "*")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES", "gvisor")
+	t.Setenv("FLOW_CONTROLLER_RESYNC_INTERVAL", "5m")
+	t.Setenv("FLOW_CONTROLLER_RECONCILE_TIMEOUT", "15s")
+
+	got := load(newFlagSet(), []string{"-reconcile-timeout=20s", "-runtime-allowed-runtime-classes=kata,gvisor"})
+
+	if !reflect.DeepEqual(got.RuntimeAllowedServiceAccounts, []string{"flow-runner", "batch-runner"}) {
+		t.Fatalf("allowed service accounts: %q", got.RuntimeAllowedServiceAccounts)
+	}
+	if got.RuntimeDefaultServiceAccount != "flow-default" {
+		t.Fatalf("default service account: %q", got.RuntimeDefaultServiceAccount)
+	}
+	if !reflect.DeepEqual(got.RuntimeAllowedImagePrefixes, []string{"ghcr.io/acme/"}) ||
+		!reflect.DeepEqual(got.RuntimeAllowedImagePullSecrets, []string{"*"}) ||
+		!reflect.DeepEqual(got.RuntimeAllowedRuntimeClasses, []string{"kata", "gvisor"}) {
+		t.Fatalf("allow-lists: %+v", got)
+	}
+	if got.ResyncInterval != 5*time.Minute || got.ReconcileTimeout != 20*time.Second {
+		t.Fatalf("timings: resync=%v reconcile=%v", got.ResyncInterval, got.ReconcileTimeout)
 	}
 }
