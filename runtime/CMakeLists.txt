@@ -157,6 +157,18 @@ target_link_libraries(flow_runtime
         spdlog::spdlog
 )
 
+# jemalloc must be a direct dependency of the executable, not only of
+# libflowpipe_runtime.so: symbol lookup searches the executable's own
+# DT_NEEDED list first, so only then does jemalloc's malloc/free win over
+# glibc's for the whole process. Otherwise malloc binds to glibc while
+# plugins that call jemalloc's extra entry points (libarrow_s3 uses
+# sdallocx) hand glibc memory to jemalloc and crash. --no-as-needed keeps
+# the dependency although main.cc calls no allocator symbol directly; it is
+# a link option (not a push/pop pair around the library) because CMake may
+# reorder and deduplicate link-line items.
+target_link_options(flow_runtime PRIVATE "LINKER:--no-as-needed")
+target_link_libraries(flow_runtime PRIVATE ${JEMALLOC_LIB})
+
 # <prefix>/bin/flow_runtime finds <prefix>/<libdir>/libflowpipe_runtime.so
 # without LD_LIBRARY_PATH.
 set_target_properties(flow_runtime PROPERTIES
