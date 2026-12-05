@@ -30,6 +30,15 @@ func (m *MemoryQueue) Add(key string) {
 	m.q.Add(key)
 }
 
+// AddAfter adds key after delay. Its queue lag is measured from when it
+// becomes due, not from now.
+func (m *MemoryQueue) AddAfter(key string, delay time.Duration) {
+	m.mu.Lock()
+	m.enqueued[key] = time.Now().Add(delay)
+	m.mu.Unlock()
+	m.q.AddAfter(key, delay)
+}
+
 func (m *MemoryQueue) Get() (string, time.Duration, bool) {
 	item, shutdown := m.q.Get()
 	if shutdown {
@@ -80,5 +89,5 @@ func (m *MemoryQueue) dequeueLag(key string) time.Duration {
 		return 0
 	}
 	delete(m.enqueued, key)
-	return time.Since(enqueuedAt)
+	return max(time.Since(enqueuedAt), 0)
 }

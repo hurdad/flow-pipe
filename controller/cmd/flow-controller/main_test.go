@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +24,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/hurdad/flow-pipe/controller/internal/config"
+	"github.com/hurdad/flow-pipe/controller/internal/observability"
 	"github.com/hurdad/flow-pipe/controller/internal/store"
 )
 
@@ -32,6 +36,7 @@ func (w stubWatch) Err() error                      { return nil }
 
 type stubStore struct {
 	listErr error
+	pingErr error
 	lists   atomic.Int32
 	closed  atomic.Bool
 }
@@ -47,7 +52,16 @@ func (s *stubStore) GetActiveFlow(context.Context, string) (*flowpipev1.FlowSpec
 	return nil, 0, nil
 }
 func (s *stubStore) UpdateStatus(context.Context, string, *flowpipev1.FlowStatus) error { return nil }
-func (s *stubStore) Close() error                                                       { s.closed.Store(true); return nil }
+func (s *stubStore) GetStatus(context.Context, string) (*flowpipev1.FlowStatus, error) {
+	return nil, nil
+}
+func (s *stubStore) Ping(ctx context.Context) error {
+	if s.pingErr != nil {
+		return s.pingErr
+	}
+	return ctx.Err()
+}
+func (s *stubStore) Close() error { s.closed.Store(true); return nil }
 
 func testDeps(st store.Store, kube kubernetes.Interface) deps {
 	return deps{
@@ -176,13 +190,189 @@ func TestRuntimePolicyFromConfig(t *testing.T) {
 	cfg := baseConfig()
 	cfg.RuntimeAllowedServiceAccounts = []string{"sa"}
 	cfg.RuntimeDefaultServiceAccount = "def"
-	cfg.RuntimeAllowedImagePrefixes = []string{"img/"}
+	cfg.RuntimeAllowedImagePrefixes = []string{"img/", "ghcr.io/hurdad", "*"}
 	cfg.RuntimeAllowedImagePullSecrets = []string{"sec"}
 	cfg.RuntimeAllowedRuntimeClasses = []string{"rc"}
-	p := runtimePolicy(cfg)
-	if p.AllowedServiceAccounts[0] != "sa" || p.DefaultServiceAccount != "def" || p.AllowedImagePrefixes[0] != "img/" ||
-		p.AllowedImagePullSecrets[0] != "sec" || p.AllowedRuntimeClasses[0] != "rc" {
+	cfg.RuntimeDefaultImage = "img/runtime:1"
+	cfg.RuntimeReservedLabelKeys = []string{"tier"}
+	cfg.RuntimeDeniedEnvPrefixes = []string{"AWS_"}
+	cfg.RuntimeTmpSizeLimit = "1Gi"
+	cfg.RuntimeTerminationGracePeriod = 30 * time.Second
+	p, err := runtimePolicy(context.Background(), cfg, observability.Logger{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AllowedServiceAccounts[0] != "sa" || p.DefaultServiceAccount != "def" ||
+		strings.Join(p.AllowedImagePrefixes, ",") != "img/,ghcr.io/hurdad/,*" ||
+		p.AllowedImagePullSecrets[0] != "sec" || p.AllowedRuntimeClasses[0] != "rc" ||
+		p.DefaultImage != "img/runtime:1" || p.ReservedLabelKeys[0] != "tier" || p.DeniedEnvPrefixes[0] != "AWS_" ||
+		p.TmpSizeLimit.String() != "1Gi" || p.TerminationGracePeriod != 30*time.Second {
 		t.Fatalf("policy: %+v", p)
+	}
+
+	cfg.RuntimeTmpSizeLimit = "a lot"
+	if _, err := runtimePolicy(context.Background(), cfg, observability.Logger{}); err == nil {
+		t.Fatal("invalid size limit must be rejected")
+	}
+	// ...and stops startup.
+	if err := run(context.Background(), cfg, testDeps(&stubStore{}, fake.NewSimpleClientset())); err == nil ||
+		!strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("run: %v", err)
+	}
+}
+
+func TestHealthHandler(t *testing.T) {
+	st := &stubStore{}
+	h := healthHandler(st)
+	get := func(path string) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	if get("/healthz") != http.StatusOK || get("/readyz") != http.StatusOK {
+		t.Fatal("healthy store: both endpoints must be OK")
+	}
+	st.pingErr = errors.New("etcd down")
+	if get("/healthz") != http.StatusOK {
+		t.Fatal("liveness must not depend on the store")
+	}
+	if get("/readyz") != http.StatusServiceUnavailable {
+		t.Fatal("readiness must fail without the store")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/healthz", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d", rec.Code)
+	}
+}
+
+func TestReadinessTimesOut(t *testing.T) {
+	h := healthHandler(blockingPinger{})
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable || time.Since(start) > 5*time.Second {
+		t.Fatalf("code %d after %v", rec.Code, time.Since(start))
+	}
+}
+
+type blockingPinger struct{}
+
+func (blockingPinger) Ping(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestServeHealth(t *testing.T) {
+	stop, err := serveHealth("127.0.0.1:0", &stubStore{}, observability.Logger{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	// A taken address fails startup.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err := serveHealth(ln.Addr().String(), &stubStore{}, observability.Logger{}); err == nil {
+		t.Fatal("expected listen error")
+	}
+	cfg := baseConfig()
+	cfg.HealthAddr = ln.Addr().String()
+	if err := run(context.Background(), cfg, testDeps(&stubStore{}, fake.NewSimpleClientset())); err == nil ||
+		!strings.Contains(err.Error(), "health endpoint") {
+		t.Fatalf("run: %v", err)
+	}
+}
+
+func TestRunServesHealthEndpoints(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	cfg := baseConfig()
+	cfg.HealthAddr = addr
+	st := &stubStore{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runAsync(ctx, cfg, testDeps(st, fake.NewSimpleClientset()))
+	waitUntil(t, "readyz", func() bool {
+		resp, err := http.Get("http://" + addr + "/readyz")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+	cancel()
+	if err := await(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := http.Get("http://" + addr + "/healthz"); err == nil {
+		t.Fatal("health endpoint must stop with the process")
+	}
+}
+
+// A new term must not start Run until the previous term's Run returned.
+func TestTermRunnerSerializesTerms(t *testing.T) {
+	var running, overlaps atomic.Int32
+	release := make(chan struct{})
+	tr := &termRunner{run: func(ctx context.Context) error {
+		if running.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		defer running.Add(-1)
+		<-ctx.Done()
+		<-release // keeps draining after its term ended
+		return nil
+	}}
+
+	term1, end1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- tr.runTerm(term1) }()
+	waitUntil(t, "first term running", func() bool { return running.Load() == 1 })
+	end1()
+
+	term2, end2 := context.WithCancel(context.Background())
+	defer end2()
+	done2 := make(chan error, 1)
+	go func() { done2 <- tr.runTerm(term2) }()
+	time.Sleep(50 * time.Millisecond)
+	if running.Load() != 1 {
+		t.Fatal("second term started while the first was draining")
+	}
+	release <- struct{}{} // first term finishes draining
+	if err := <-done1; err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "second term running", func() bool { return running.Load() == 1 && len(done2) == 0 })
+	end2()
+	close(release)
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+	tr.wait()
+	if overlaps.Load() != 0 {
+		t.Fatal("terms overlapped")
+	}
+
+	// A term that ended before it could start does not run; errors of a
+	// term that already ended are not reported.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	tr = &termRunner{run: func(context.Context) error { called = true; return errors.New("x") }}
+	if err := tr.runTerm(ended); err != nil || called {
+		t.Fatalf("ended term: err=%v called=%v", err, called)
+	}
+	live, stop := context.WithCancel(context.Background())
+	tr = &termRunner{run: func(context.Context) error { stop(); return errors.New("lost lease mid-run") }}
+	if err := tr.runTerm(live); err != nil {
+		t.Fatalf("error of an ended term must be dropped: %v", err)
 	}
 }
 

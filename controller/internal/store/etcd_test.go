@@ -1,21 +1,17 @@
 package store
 
 import (
-	"context"
 	"testing"
 
-	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestBuildWatchEvent_AddAndUpdate(t *testing.T) {
 	tests := []struct {
-		name      string
-		event     *clientv3.Event
-		wantType  WatchEventType
-		wantSpec  bool
-		wantFetch bool
+		name     string
+		event    *clientv3.Event
+		wantType WatchEventType
 	}{
 		{
 			name: "new flow",
@@ -27,9 +23,7 @@ func TestBuildWatchEvent_AddAndUpdate(t *testing.T) {
 					ModRevision:    1,
 				},
 			},
-			wantType:  WatchAdded,
-			wantSpec:  true,
-			wantFetch: true,
+			wantType: WatchAdded,
 		},
 		{
 			name: "updated flow",
@@ -41,38 +35,22 @@ func TestBuildWatchEvent_AddAndUpdate(t *testing.T) {
 					ModRevision:    2,
 				},
 			},
-			wantType:  WatchUpdated,
-			wantSpec:  true,
-			wantFetch: true,
+			wantType: WatchUpdated,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fetched := false
-			fetchActive := func(ctx context.Context, name string) (*flowpipev1.FlowSpec, uint64, error) {
-				fetched = true
-				if name != "example" {
-					t.Fatalf("expected name example, got %s", name)
-				}
-				return &flowpipev1.FlowSpec{}, 1, nil
-			}
-
-			ev, ok := buildWatchEvent(context.Background(), tt.event, fetchActive)
+			ev, ok := buildWatchEvent(tt.event)
 			if !ok {
 				t.Fatalf("expected event to be processed")
 			}
-
 			if ev.Type != tt.wantType {
 				t.Fatalf("event type = %s, want %s", ev.Type, tt.wantType)
 			}
-
-			if (ev.Flow.Spec != nil) != tt.wantSpec {
-				t.Fatalf("spec presence = %t, want %t", ev.Flow.Spec != nil, tt.wantSpec)
-			}
-
-			if fetched != tt.wantFetch {
-				t.Fatalf("fetchActive called = %t, want %t", fetched, tt.wantFetch)
+			// Events carry only the name; the controller reads the store.
+			if ev.Flow == nil || ev.Flow.Name != "example" || ev.Flow.Spec != nil {
+				t.Fatalf("unexpected flow payload %#v", ev.Flow)
 			}
 		})
 	}
@@ -86,43 +64,39 @@ func TestBuildWatchEvent_Delete(t *testing.T) {
 		},
 	}
 
-	fetchActive := func(ctx context.Context, name string) (*flowpipev1.FlowSpec, uint64, error) {
-		t.Fatalf("fetchActive should not be called for delete events")
-		return nil, 0, nil
-	}
-
-	ev, ok := buildWatchEvent(context.Background(), event, fetchActive)
+	ev, ok := buildWatchEvent(event)
 	if !ok {
 		t.Fatalf("expected delete event to be processed")
 	}
-
 	if ev.Type != WatchDeleted {
 		t.Fatalf("event type = %s, want %s", ev.Type, WatchDeleted)
 	}
-
-	if ev.Flow == nil || ev.Flow.Name != "example" {
+	if ev.Flow == nil || ev.Flow.Name != "example" || ev.Flow.Spec != nil {
 		t.Fatalf("unexpected flow payload %#v", ev.Flow)
-	}
-
-	if ev.Flow.Spec != nil {
-		t.Fatalf("spec should be nil for delete events")
 	}
 }
 
-func TestBuildWatchEvent_IgnoresNonActiveKeys(t *testing.T) {
-	event := &clientv3.Event{
-		Type: clientv3.EventTypePut,
-		Kv: &mvccpb.KeyValue{
-			Key: []byte("/flowpipe/flows/example/status"),
-		},
+func TestBuildWatchEvent_IgnoresOtherKeys(t *testing.T) {
+	for _, key := range []string{
+		"/flowpipe/flows/example/status",
+		"/flowpipe/flows/example/versions/1/spec",
+		"/flowpipe/flows//active",
+		"/flowpipe/flows/a/b/active",
+		"/other/example/active",
+	} {
+		event := &clientv3.Event{Type: clientv3.EventTypePut, Kv: &mvccpb.KeyValue{Key: []byte(key)}}
+		if _, ok := buildWatchEvent(event); ok {
+			t.Fatalf("%s: expected event to be ignored", key)
+		}
 	}
-
-	fetchActive := func(ctx context.Context, name string) (*flowpipev1.FlowSpec, uint64, error) {
-		t.Fatalf("fetchActive should not be called for ignored keys")
-		return nil, 0, nil
+	if _, ok := buildWatchEvent(nil); ok {
+		t.Fatal("nil event must be ignored")
 	}
-
-	if _, ok := buildWatchEvent(context.Background(), event, fetchActive); ok {
-		t.Fatalf("expected event to be ignored")
+	if _, ok := buildWatchEvent(&clientv3.Event{}); ok {
+		t.Fatal("event without kv must be ignored")
+	}
+	bad := &clientv3.Event{Type: 99, Kv: &mvccpb.KeyValue{Key: []byte("/flowpipe/flows/x/active")}}
+	if _, ok := buildWatchEvent(bad); ok {
+		t.Fatal("unknown event type must be ignored")
 	}
 }

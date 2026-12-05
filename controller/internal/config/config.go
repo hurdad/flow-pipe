@@ -35,6 +35,26 @@ type Config struct {
 	// Runtime classes a flow spec may select. Empty: none.
 	RuntimeAllowedRuntimeClasses []string
 
+	// Runtime image for flows whose spec sets none (still subject to
+	// RuntimeAllowedImagePrefixes). Empty: such flows fail.
+	RuntimeDefaultImage string
+
+	// Pod label keys flow specs may not set, in addition to the built-in
+	// ones (flowpipe.io/*, app.kubernetes.io/*, app). An entry ending in
+	// "/" reserves that whole key prefix.
+	RuntimeReservedLabelKeys []string
+
+	// Env var name prefixes flow specs may not set, in addition to the
+	// built-in ones (LD_, FLOWPIPE_, FLOW_PIPE_).
+	RuntimeDeniedEnvPrefixes []string
+
+	// sizeLimit of the runtime pods' /tmp emptyDir (a Kubernetes quantity,
+	// e.g. "1Gi"). Empty or "0": unlimited.
+	RuntimeTmpSizeLimit string
+
+	// terminationGracePeriodSeconds of runtime pods. 0: Kubernetes default.
+	RuntimeTerminationGracePeriod time.Duration
+
 	// Interval between full resyncs (re-enqueue every flow and collect
 	// orphaned runtime objects). 0 disables periodic resync.
 	ResyncInterval time.Duration
@@ -68,4 +88,7 @@ type Config struct {
 
 	// Leader election retry period.
 	LeaderElectionRetryPeriod time.Duration
+
+	// Listen address of the /healthz and /readyz endpoints. Empty disables.
+	HealthAddr string
 }

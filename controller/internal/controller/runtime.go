@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"math"
+	"strconv"
+	"time"
 
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -27,6 +30,25 @@ const (
 	runtimeConfigPath     = "/config/flow.yaml"
 	runtimeConfigHashKey  = "flowpipe.io/flow-config-checksum"
 	resourceProfileKey    = "flowpipe.io/resource-profile"
+
+	// flowVersionKey (workload annotation) records the flow version the
+	// workload was last applied for, so a rejected update can report which
+	// version is still running.
+	flowVersionKey = "flowpipe.io/flow-version"
+
+	// templateChecksumKey (workload annotation) is a checksum of the whole
+	// desired pod template, including controller-side inputs (default
+	// image, policy settings, telemetry env). Jobs are recreated when it
+	// changes.
+	templateChecksumKey = "flowpipe.io/pod-template-checksum"
+
+	// allowAbsolutePluginPathsEnv is set to "0" on every runtime container:
+	// flow specs may only load plugins from the image's plugin directory.
+	allowAbsolutePluginPathsEnv = "FLOWPIPE_ALLOW_ABSOLUTE_PLUGIN_PATHS"
+
+	// jobRecreateRequeue is how soon a flow is reconciled again while an
+	// outdated Job's pods are still terminating.
+	jobRecreateRequeue = 2 * time.Second
 )
 
 // workloadKind identifies the Kubernetes workload kinds a flow can run as.
@@ -40,16 +62,68 @@ const (
 	kindCronJob
 )
 
-// backgroundDelete removes dependents (ReplicaSets, Pods, Jobs) in the
-// background instead of orphaning them (the default for some clients).
-func backgroundDelete() metav1.DeleteOptions {
-	policy := metav1.DeletePropagationBackground
-	return metav1.DeleteOptions{PropagationPolicy: &policy}
+func (k workloadKind) String() string {
+	switch k {
+	case kindDeployment:
+		return "deployment"
+	case kindDaemonSet:
+		return "daemonset"
+	case kindJob:
+		return "job"
+	case kindCronJob:
+		return "cronjob"
+	default:
+		return "none"
+	}
 }
 
-// ensureRuntime creates or updates the ConfigMap and workload for spec and
-// removes workloads of other kinds left behind by an earlier execution mode.
-// policy restricts what the spec may request (see RuntimePolicy).
+// deleteOptions deletes with the given propagation (background: dependents
+// such as ReplicaSets, Pods and Jobs are removed instead of orphaned;
+// foreground: the object stays until its dependents are gone). uid, when
+// set, is a precondition: an object replaced since it was checked is left
+// alone.
+func deleteOptions(policy metav1.DeletionPropagation, uid string) metav1.DeleteOptions {
+	opts := metav1.DeleteOptions{PropagationPolicy: &policy}
+	if uid != "" {
+		opts.Preconditions = metav1.NewUIDPreconditions(uid)
+	}
+	return opts
+}
+
+// requeueError reports a reconcile that made progress but must look again
+// soon (e.g. an outdated Job's pods are still terminating). It is not a
+// failure: the flow is DEPLOYING and requeued after the delay without
+// rate-limited backoff.
+type requeueError struct {
+	after  time.Duration
+	reason string
+}
+
+func (e *requeueError) Error() string { return e.reason }
+
+// notManagedError refuses to touch an object that exists under a name the
+// controller wants but does not carry the flow's ownership label.
+func notManagedError(flow, kind, name string) error {
+	return &PolicyError{Flow: flow, Reason: fmt.Sprintf(
+		"%s %q exists and is not managed by flow-pipe (missing label %s=%s)", kind, name, flowLabelKey, flow)}
+}
+
+// managedBy reports whether an object's labels mark it as flow's.
+func managedBy(labels map[string]string, flow string) bool {
+	return labels[flowLabelKey] == flow
+}
+
+// runtimeResult describes the workload applied for a flow.
+type runtimeResult struct {
+	kind workloadKind
+	name string
+	// object is the workload as returned by the API (Deployment, DaemonSet,
+	// Job or CronJob), including its status.
+	object any
+}
+
+// ensureRuntime is applyRuntime without version tracking; it returns the
+// workload name.
 func ensureRuntime(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -60,36 +134,112 @@ func ensureRuntime(
 	otelEndpoint string,
 	policy RuntimePolicy,
 ) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("kubernetes client is required for runtime reconciliation")
-	}
-	if spec == nil {
-		return "", fmt.Errorf("flow spec is required")
-	}
-	if spec.Name == "" {
-		return "", fmt.Errorf("flow name is required")
-	}
+	res, err := applyRuntime(ctx, client, namespace, spec, 0, imagePullPolicy, observabilityEnabled, otelEndpoint, policy)
+	return res.name, err
+}
 
-	image := ""
-	if spec.Kubernetes != nil && spec.Kubernetes.Image != nil {
-		image = *spec.Kubernetes.Image
+// resolveImage returns the runtime image for spec: its own, else the
+// policy's default. Both must pass the image allow-list.
+func resolveImage(spec *flowpipev1.FlowSpec, policy RuntimePolicy) (string, error) {
+	image := spec.GetKubernetes().GetImage()
+	if image == "" {
+		image = policy.DefaultImage
 	}
 	if image == "" {
-		return "", fmt.Errorf("runtime image is required for flow %q", spec.Name)
+		return "", &PolicyError{Flow: spec.Name, Reason: "runtime image is required (set spec.kubernetes.image or configure a default runtime image)"}
 	}
 	if !policy.imageAllowed(image) {
 		return "", &PolicyError{Flow: spec.Name, Reason: fmt.Sprintf("image %q does not match any allowed image prefix", image)}
 	}
+	return image, nil
+}
 
-	configMapName := fmt.Sprintf("%s-config", spec.Name)
-	configChecksum, err := applyConfigMap(ctx, client, namespace, configMapName, spec)
-	if err != nil {
-		return "", err
+// replicasFromSpec returns the Deployment replica count: spec.kubernetes.
+// replicas, or 1 when unset or 0.
+func replicasFromSpec(spec *flowpipev1.FlowSpec) int32 {
+	r := spec.GetKubernetes().GetReplicas()
+	if r == 0 {
+		return 1
+	}
+	if r > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(r)
+}
+
+// workloadKindFor returns the workload kind spec runs as.
+func workloadKindFor(spec *flowpipev1.FlowSpec) workloadKind {
+	mode := flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING
+	if spec.GetExecution() != nil {
+		mode = spec.GetExecution().GetMode()
+	}
+	options := spec.GetKubernetesOptions()
+	switch {
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB && options.GetCron().GetSchedule() != "":
+		return kindCronJob
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB:
+		return kindJob
+	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING &&
+		options.GetStreamingWorkloadKind() == flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET:
+		return kindDaemonSet
+	default:
+		// Streaming (and unspecified) mode runs as a Deployment.
+		return kindDeployment
+	}
+}
+
+// specWarnings lists spec settings the runtime ignores, for logging.
+func specWarnings(spec *flowpipev1.FlowSpec) []string {
+	var out []string
+	if spec.GetKubernetes() != nil && spec.GetKubernetes().Replicas != nil {
+		if kind := workloadKindFor(spec); kind != kindDeployment {
+			out = append(out, fmt.Sprintf("kubernetes.replicas is only used for Deployment-based streaming flows; ignored for a %s", kind))
+		} else if spec.GetKubernetes().GetReplicas() == 0 {
+			out = append(out, "kubernetes.replicas 0 is not supported; using 1")
+		}
+	}
+	return out
+}
+
+// applyRuntime creates or updates the ConfigMap and workload for spec and
+// removes workloads of other kinds left behind by an earlier execution mode.
+// policy restricts what the spec may request (see RuntimePolicy). version
+// (0: unknown) is recorded on the workload.
+//
+// Errors the API or the policy will keep returning (see isTerminal) leave
+// the previously deployed workload untouched: the ConfigMap is restored to
+// its previous content, and workloads of other kinds are only removed after
+// the new one was applied.
+func applyRuntime(
+	ctx context.Context,
+	client kubernetes.Interface,
+	namespace string,
+	spec *flowpipev1.FlowSpec,
+	version uint64,
+	imagePullPolicy corev1.PullPolicy,
+	observabilityEnabled bool,
+	otelEndpoint string,
+	policy RuntimePolicy,
+) (runtimeResult, error) {
+	if client == nil {
+		return runtimeResult{}, fmt.Errorf("kubernetes client is required for runtime reconciliation")
+	}
+	if spec == nil {
+		return runtimeResult{}, fmt.Errorf("flow spec is required")
+	}
+	if spec.Name == "" {
+		return runtimeResult{}, fmt.Errorf("flow name is required")
 	}
 
-	mode := flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING
-	if spec.Execution != nil {
-		mode = spec.Execution.Mode
+	image, err := resolveImage(spec, policy)
+	if err != nil {
+		return runtimeResult{}, err
+	}
+
+	configMapName := fmt.Sprintf("%s-config", spec.Name)
+	configChecksum, restoreConfig, err := applyConfigMap(ctx, client, namespace, configMapName, spec)
+	if err != nil {
+		return runtimeResult{}, err
 	}
 
 	params := podTemplateParams{
@@ -105,56 +255,85 @@ func ensureRuntime(
 		env:                  spec.GetEnv(),
 		policy:               policy,
 	}
-	options := spec.GetKubernetesOptions()
+	kind := workloadKindFor(spec)
+	if kind == kindJob || kind == kindCronJob {
+		params.restartPolicy = restartPolicyFromSpec(spec)
+	}
+	template := runtimePodTemplate(params)
+	meta := workloadMeta{flowName: spec.Name, version: version, templateChecksum: checksumOf(template)}
 
-	var (
-		kind workloadKind
-		name string
-	)
-	switch {
-	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB && options.GetCron().GetSchedule() != "":
-		params.restartPolicy = restartPolicyFromSpec(spec)
-		kind = kindCronJob
-		name, err = applyCronJob(ctx, client, namespace, spec.Name, params, options.Cron)
-	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_JOB:
-		params.restartPolicy = restartPolicyFromSpec(spec)
-		kind = kindJob
-		name, err = applyJob(ctx, client, namespace, spec.Name, params)
-	case mode == flowpipev1.ExecutionMode_EXECUTION_MODE_STREAMING &&
-		options.GetStreamingWorkloadKind() == flowpipev1.StreamingWorkloadKind_STREAMING_WORKLOAD_KIND_DAEMONSET:
-		kind = kindDaemonSet
-		name, err = applyDaemonSet(ctx, client, namespace, fmt.Sprintf("%s-runtime", spec.Name), params)
+	res := runtimeResult{kind: kind}
+	switch kind {
+	case kindCronJob:
+		res.name = spec.Name
+		res.object, err = applyCronJob(ctx, client, namespace, res.name, template, meta, spec.GetKubernetesOptions().GetCron())
+	case kindJob:
+		res.name = spec.Name
+		res.object, err = applyJob(ctx, client, namespace, res.name, template, meta, configChecksum)
+	case kindDaemonSet:
+		res.name = fmt.Sprintf("%s-runtime", spec.Name)
+		res.object, err = applyDaemonSet(ctx, client, namespace, res.name, template, meta)
 	default:
-		// Streaming (and unspecified) mode runs as a Deployment.
-		kind = kindDeployment
-		name, err = applyDeployment(ctx, client, namespace, fmt.Sprintf("%s-runtime", spec.Name), params)
+		res.name = fmt.Sprintf("%s-runtime", spec.Name)
+		res.object, err = applyDeployment(ctx, client, namespace, res.name, template, meta, replicasFromSpec(spec))
 	}
 	if err != nil {
-		return name, err
+		if isTerminal(err) {
+			// Keep the previous version's pods on their own config.
+			if rerr := restoreConfig(ctx); rerr != nil {
+				return res, fmt.Errorf("restore configmap %q after rejected update: %w", configMapName, rerr)
+			}
+		}
+		return res, err
 	}
 
 	// A flow that switched mode (streaming <-> job, Deployment <-> DaemonSet,
 	// Job <-> CronJob) must not keep running its previous workload.
 	if err := deleteWorkloads(ctx, client, namespace, spec.Name, kind); err != nil {
-		return name, err
+		return res, err
 	}
-	return name, nil
+	return res, nil
 }
 
+// isTerminal reports errors that retrying cannot fix: a policy rejection
+// (including an object the controller does not own) or the API refusing
+// the object as invalid.
+func isTerminal(err error) bool {
+	var policyErr *PolicyError
+	return errors.As(err, &policyErr) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+}
+
+// checksumOf returns a hex SHA-256 of v's JSON encoding (map keys are
+// sorted, so it is deterministic).
+func checksumOf(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		// Unreachable for API types; still yield a value that never matches.
+		return "unmarshalable:" + err.Error()
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// applyConfigMap writes the flow spec ConfigMap and returns its checksum
+// and a function that restores the previous content (deletes the ConfigMap
+// if it was created here).
 func applyConfigMap(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
 	name string,
 	spec *flowpipev1.FlowSpec,
-) (string, error) {
+) (string, func(context.Context) error, error) {
+	noop := func(context.Context) error { return nil }
+
 	payload, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(spec)
 	if err != nil {
-		return "", fmt.Errorf("marshal flow spec: %w", err)
+		return "", noop, fmt.Errorf("marshal flow spec: %w", err)
 	}
 	yamlPayload, err := yaml.JSONToYAML(payload)
 	if err != nil {
-		return "", fmt.Errorf("marshal flow spec as yaml: %w", err)
+		return "", noop, fmt.Errorf("marshal flow spec as yaml: %w", err)
 	}
 	checksum := sha256.Sum256(yamlPayload)
 	checksumValue := hex.EncodeToString(checksum[:])
@@ -175,21 +354,48 @@ func applyConfigMap(
 	cmClient := client.CoreV1().ConfigMaps(namespace)
 	current, err := cmClient.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			_, err = cmClient.Create(ctx, desired, metav1.CreateOptions{})
-			return checksumValue, err
+		if !apierrors.IsNotFound(err) {
+			return checksumValue, noop, err
 		}
-		return checksumValue, err
+		created, err := cmClient.Create(ctx, desired, metav1.CreateOptions{})
+		if err != nil {
+			return checksumValue, noop, err
+		}
+		return checksumValue, func(ctx context.Context) error {
+			err := cmClient.Delete(ctx, name, deleteOptions(metav1.DeletePropagationBackground, string(created.UID)))
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}, nil
+	}
+	if !managedBy(current.Labels, spec.Name) {
+		return checksumValue, noop, notManagedError(spec.Name, "configmap", name)
 	}
 
+	previous := current.Data
+	unchanged := current.Data[runtimeConfigKey] == desired.Data[runtimeConfigKey] && len(current.Data) == 1
 	current.Data = desired.Data
 	current.Labels = desired.Labels
-	_, err = cmClient.Update(ctx, current, metav1.UpdateOptions{})
-	return checksumValue, err
+	if _, err := cmClient.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		return checksumValue, noop, err
+	}
+	if unchanged {
+		return checksumValue, noop, nil
+	}
+	return checksumValue, func(ctx context.Context) error {
+		cm, err := cmClient.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		cm.Data = previous
+		_, err = cmClient.Update(ctx, cm, metav1.UpdateOptions{})
+		return err
+	}, nil
 }
 
 // flowSelector selects a flow's pods. It only uses the reserved flow label,
-// which specs cannot set (see isReservedLabel).
+// which specs cannot set (see RuntimePolicy.isReservedLabel).
 func flowSelector(flowName string) *metav1.LabelSelector {
 	return &metav1.LabelSelector{
 		MatchLabels: map[string]string{
@@ -198,25 +404,59 @@ func flowSelector(flowName string) *metav1.LabelSelector {
 	}
 }
 
+// workloadMeta is the controller-owned metadata of a flow workload.
+type workloadMeta struct {
+	flowName         string
+	version          uint64
+	templateChecksum string
+}
+
+func (m workloadMeta) labels() map[string]string {
+	return map[string]string{flowLabelKey: m.flowName}
+}
+
+// annotate sets the controller-owned annotations on obj, keeping any
+// others (e.g. deployment.kubernetes.io/revision). It reports whether
+// anything changed.
+func (m workloadMeta) annotate(obj *metav1.ObjectMeta) bool {
+	want := map[string]string{templateChecksumKey: m.templateChecksum}
+	if m.version > 0 {
+		want[flowVersionKey] = strconv.FormatUint(m.version, 10)
+	}
+	changed := false
+	for k, v := range want {
+		if obj.Annotations[k] != v {
+			if obj.Annotations == nil {
+				obj.Annotations = map[string]string{}
+			}
+			obj.Annotations[k] = v
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (m workloadMeta) objectMeta(name, namespace string) metav1.ObjectMeta {
+	meta := metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: m.labels()}
+	m.annotate(&meta)
+	return meta
+}
+
 func applyDeployment(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
 	name string,
-	params podTemplateParams,
-) (string, error) {
+	template corev1.PodTemplateSpec,
+	meta workloadMeta,
+	replicas int32,
+) (*appsv1.Deployment, error) {
 	desired := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				flowLabelKey: params.flowName,
-			},
-		},
+		ObjectMeta: meta.objectMeta(name, namespace),
 		Spec: appsv1.DeploymentSpec{
-			Replicas: int32Ptr(1),
-			Selector: flowSelector(params.flowName),
-			Template: runtimePodTemplate(params),
+			Replicas: int32Ptr(replicas),
+			Selector: flowSelector(meta.flowName),
+			Template: template,
 		},
 	}
 
@@ -224,16 +464,18 @@ func applyDeployment(
 	current, err := deployments.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			_, err = deployments.Create(ctx, desired, metav1.CreateOptions{})
-			return name, err
+			return deployments.Create(ctx, desired, metav1.CreateOptions{})
 		}
-		return name, err
+		return nil, err
+	}
+	if !managedBy(current.Labels, meta.flowName) {
+		return nil, notManagedError(meta.flowName, "deployment", name)
 	}
 
 	current.Spec = desired.Spec
 	current.Labels = desired.Labels
-	_, err = deployments.Update(ctx, current, metav1.UpdateOptions{})
-	return name, err
+	meta.annotate(&current.ObjectMeta)
+	return deployments.Update(ctx, current, metav1.UpdateOptions{})
 }
 
 func applyDaemonSet(
@@ -241,19 +483,14 @@ func applyDaemonSet(
 	client kubernetes.Interface,
 	namespace string,
 	name string,
-	params podTemplateParams,
-) (string, error) {
+	template corev1.PodTemplateSpec,
+	meta workloadMeta,
+) (*appsv1.DaemonSet, error) {
 	desired := &appsv1.DaemonSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				flowLabelKey: params.flowName,
-			},
-		},
+		ObjectMeta: meta.objectMeta(name, namespace),
 		Spec: appsv1.DaemonSetSpec{
-			Selector: flowSelector(params.flowName),
-			Template: runtimePodTemplate(params),
+			Selector: flowSelector(meta.flowName),
+			Template: template,
 		},
 	}
 
@@ -261,67 +498,116 @@ func applyDaemonSet(
 	current, err := daemonSets.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			_, err = daemonSets.Create(ctx, desired, metav1.CreateOptions{})
-			return name, err
+			return daemonSets.Create(ctx, desired, metav1.CreateOptions{})
 		}
-		return name, err
+		return nil, err
+	}
+	if !managedBy(current.Labels, meta.flowName) {
+		return nil, notManagedError(meta.flowName, "daemonset", name)
 	}
 
 	current.Spec = desired.Spec
 	current.Labels = desired.Labels
-	_, err = daemonSets.Update(ctx, current, metav1.UpdateOptions{})
-	return name, err
+	meta.annotate(&current.ObjectMeta)
+	return daemonSets.Update(ctx, current, metav1.UpdateOptions{})
 }
 
-// applyJob creates the flow's Job. Job pod templates are immutable, so when
-// the flow spec changed (its config checksum differs from the running Job's)
-// the Job is deleted and recreated; an unchanged Job is left alone so a
-// completed run is not repeated.
+// jobNeedsRecreate reports whether an existing Job must be replaced (Job pod
+// templates are immutable):
+//   - the flow spec changed (its config checksum differs): always, so a new
+//     version runs even if the previous run completed;
+//   - only controller-side inputs changed (template checksum differs: e.g.
+//     default image, policy settings, telemetry env): unless the Job
+//     already completed successfully, so a finished run is not repeated
+//     because the controller's configuration changed.
+//
+// Jobs created before template checksums were recorded are only compared by
+// config checksum, so upgrading the controller does not re-run them.
+func jobNeedsRecreate(current *batchv1.Job, configChecksum, templateChecksum string) bool {
+	if current.Spec.Template.Annotations[runtimeConfigHashKey] != configChecksum {
+		return true
+	}
+	sum, ok := current.Annotations[templateChecksumKey]
+	if !ok || sum == templateChecksum {
+		return false
+	}
+	return !jobHasCondition(current, batchv1.JobComplete)
+}
+
+func jobHasCondition(job *batchv1.Job, condition batchv1.JobConditionType) bool {
+	for _, c := range job.Status.Conditions {
+		if c.Type == condition && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// applyJob creates the flow's Job, replacing an outdated one (see
+// jobNeedsRecreate); an up-to-date Job is left alone so a completed run is
+// not repeated.
+//
+// An outdated Job is deleted with foreground propagation, so it only
+// disappears once its pods are gone; the replacement is created when the
+// old Job no longer exists. Until then a requeueError asks for another look
+// shortly (the Job and pod deletions also enqueue the flow), so the worker
+// never blocks waiting and two runs never overlap.
 func applyJob(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace string,
 	name string,
-	params podTemplateParams,
-) (string, error) {
+	template corev1.PodTemplateSpec,
+	meta workloadMeta,
+	configChecksum string,
+) (*batchv1.Job, error) {
 	desired := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				flowLabelKey: params.flowName,
-			},
-		},
+		ObjectMeta: meta.objectMeta(name, namespace),
 		Spec: batchv1.JobSpec{
-			Template: runtimePodTemplate(params),
+			Template: template,
 		},
 	}
+	waiting := &requeueError{after: jobRecreateRequeue, reason: fmt.Sprintf("waiting for the previous run of job %q to terminate", name)}
 
 	jobs := client.BatchV1().Jobs(namespace)
 	current, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			_, err = jobs.Create(ctx, desired, metav1.CreateOptions{})
+			return jobs.Create(ctx, desired, metav1.CreateOptions{})
 		}
-		return name, err
+		return nil, err
 	}
-
+	if !managedBy(current.Labels, meta.flowName) {
+		return nil, notManagedError(meta.flowName, "job", name)
+	}
 	if current.DeletionTimestamp != nil {
-		// A previous replacement is still being deleted; retry later.
-		return name, fmt.Errorf("job %q is still terminating", name)
-	}
-	if current.Spec.Template.Annotations[runtimeConfigHashKey] == params.configChecksum {
-		return name, nil
+		// A previous replacement is still being deleted.
+		return nil, waiting
 	}
 
-	if err := jobs.Delete(ctx, name, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
-		return name, fmt.Errorf("delete outdated job %q: %w", name, err)
+	if !jobNeedsRecreate(current, configChecksum, meta.templateChecksum) {
+		// Same pod template: keep the Job, but record the version (e.g. a
+		// rollback to an identical spec) and checksum on it.
+		if !meta.annotate(&current.ObjectMeta) {
+			return current, nil
+		}
+		return jobs.Update(ctx, current, metav1.UpdateOptions{})
 	}
-	if _, err := jobs.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
-		// AlreadyExists while the old Job is going away: the retry recreates it.
-		return name, fmt.Errorf("recreate job %q: %w", name, err)
+
+	err = jobs.Delete(ctx, name, deleteOptions(metav1.DeletePropagationForeground, string(current.UID)))
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("delete outdated job %q: %w", name, err)
 	}
-	return name, nil
+	if _, err := jobs.Get(ctx, name, metav1.GetOptions{}); err == nil {
+		return nil, waiting // pods still terminating
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	created, err := jobs.Create(ctx, desired, metav1.CreateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("recreate job %q: %w", name, err)
+	}
+	return created, nil
 }
 
 func applyCronJob(
@@ -329,22 +615,20 @@ func applyCronJob(
 	client kubernetes.Interface,
 	namespace string,
 	name string,
-	params podTemplateParams,
+	template corev1.PodTemplateSpec,
+	meta workloadMeta,
 	cron *flowpipev1.KubernetesCronOptions,
-) (string, error) {
+) (*batchv1.CronJob, error) {
 	desired := &batchv1.CronJob{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				flowLabelKey: params.flowName,
-			},
-		},
+		ObjectMeta: meta.objectMeta(name, namespace),
 		Spec: batchv1.CronJobSpec{
 			Schedule: cron.GetSchedule(),
 			JobTemplate: batchv1.JobTemplateSpec{
+				// Scheduled Jobs carry the flow label too, so the controller
+				// sees them (status) and their pods' owner chain is labelled.
+				ObjectMeta: metav1.ObjectMeta{Labels: meta.labels()},
 				Spec: batchv1.JobSpec{
-					Template: runtimePodTemplate(params),
+					Template: template,
 				},
 			},
 		},
@@ -373,19 +657,82 @@ func applyCronJob(
 	current, err := cronJobs.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			_, err = cronJobs.Create(ctx, desired, metav1.CreateOptions{})
+			return cronJobs.Create(ctx, desired, metav1.CreateOptions{})
 		}
-		return name, err
+		return nil, err
+	}
+	if !managedBy(current.Labels, meta.flowName) {
+		return nil, notManagedError(meta.flowName, "cronjob", name)
 	}
 
 	current.Spec = desired.Spec
 	current.Labels = desired.Labels
-	_, err = cronJobs.Update(ctx, current, metav1.UpdateOptions{})
-	return name, err
+	meta.annotate(&current.ObjectMeta)
+	return cronJobs.Update(ctx, current, metav1.UpdateOptions{})
+}
+
+// flowObject is one object a flow may own: how to read and delete it.
+type flowObject struct {
+	kind workloadKind // kindNone for the ConfigMap
+	name string       // "deployment", "configmap", ...
+	obj  string       // object name
+	get  func(context.Context, string) (metav1.Object, error)
+	del  func(context.Context, string, metav1.DeleteOptions) error
+}
+
+// flowWorkloads lists the workload objects flowName may own.
+func flowWorkloads(client kubernetes.Interface, namespace, flowName string) []flowObject {
+	streamingName := fmt.Sprintf("%s-runtime", flowName)
+	deployments := client.AppsV1().Deployments(namespace)
+	daemonSets := client.AppsV1().DaemonSets(namespace)
+	jobs := client.BatchV1().Jobs(namespace)
+	cronJobs := client.BatchV1().CronJobs(namespace)
+	return []flowObject{
+		{kindDeployment, "deployment", streamingName,
+			func(ctx context.Context, n string) (metav1.Object, error) {
+				return deployments.Get(ctx, n, metav1.GetOptions{})
+			},
+			deployments.Delete},
+		{kindDaemonSet, "daemonset", streamingName,
+			func(ctx context.Context, n string) (metav1.Object, error) {
+				return daemonSets.Get(ctx, n, metav1.GetOptions{})
+			},
+			daemonSets.Delete},
+		{kindJob, "job", flowName,
+			func(ctx context.Context, n string) (metav1.Object, error) {
+				return jobs.Get(ctx, n, metav1.GetOptions{})
+			},
+			jobs.Delete},
+		{kindCronJob, "cronjob", flowName,
+			func(ctx context.Context, n string) (metav1.Object, error) {
+				return cronJobs.Get(ctx, n, metav1.GetOptions{})
+			},
+			cronJobs.Delete},
+	}
+}
+
+// deleteOwned deletes o if it exists and carries flowName's label; objects
+// the controller does not own are left alone. NotFound is not an error.
+func deleteOwned(ctx context.Context, o flowObject, flowName string) error {
+	current, err := o.get(ctx, o.obj)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get %s %q: %w", o.name, o.obj, err)
+	}
+	if !managedBy(current.GetLabels(), flowName) {
+		return nil
+	}
+	err = o.del(ctx, o.obj, deleteOptions(metav1.DeletePropagationBackground, string(current.GetUID())))
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete %s %q: %w", o.name, o.obj, err)
+	}
+	return nil
 }
 
 // deleteWorkloads deletes every workload kind of flowName except keep
-// (kindNone deletes all). NotFound is not an error.
+// (kindNone deletes all). Only objects labelled as flowName's are deleted.
 func deleteWorkloads(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -393,31 +740,21 @@ func deleteWorkloads(
 	flowName string,
 	keep workloadKind,
 ) error {
-	streamingName := fmt.Sprintf("%s-runtime", flowName)
-	deletes := []struct {
-		kind  workloadKind
-		label string
-		name  string
-		del   func(context.Context, string, metav1.DeleteOptions) error
-	}{
-		{kindDeployment, "deployment", streamingName, client.AppsV1().Deployments(namespace).Delete},
-		{kindDaemonSet, "daemonset", streamingName, client.AppsV1().DaemonSets(namespace).Delete},
-		{kindJob, "job", flowName, client.BatchV1().Jobs(namespace).Delete},
-		{kindCronJob, "cronjob", flowName, client.BatchV1().CronJobs(namespace).Delete},
-	}
-
 	var errs []error
-	for _, d := range deletes {
-		if d.kind == keep {
+	for _, o := range flowWorkloads(client, namespace, flowName) {
+		if o.kind == keep {
 			continue
 		}
-		if err := d.del(ctx, d.name, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("delete %s %q: %w", d.label, d.name, err))
+		if err := deleteOwned(ctx, o, flowName); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// deleteRuntimeResources deletes every object flowName owns (workloads and
+// ConfigMap). Objects with these names that are not labelled as the flow's
+// are left alone, so garbage collection never removes foreign objects.
 func deleteRuntimeResources(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -436,12 +773,31 @@ func deleteRuntimeResources(
 		errs = append(errs, err.(interface{ Unwrap() []error }).Unwrap()...)
 	}
 
-	configMapName := fmt.Sprintf("%s-config", flowName)
-	if err := client.CoreV1().ConfigMaps(namespace).Delete(ctx, configMapName, backgroundDelete()); err != nil && !apierrors.IsNotFound(err) {
-		errs = append(errs, fmt.Errorf("delete configmap %q: %w", configMapName, err))
+	configMaps := client.CoreV1().ConfigMaps(namespace)
+	cm := flowObject{name: "configmap", obj: fmt.Sprintf("%s-config", flowName),
+		get: func(ctx context.Context, n string) (metav1.Object, error) {
+			return configMaps.Get(ctx, n, metav1.GetOptions{})
+		},
+		del: configMaps.Delete}
+	if err := deleteOwned(ctx, cm, flowName); err != nil {
+		errs = append(errs, err)
 	}
 
 	return errors.Join(errs...)
+}
+
+// runningWorkload finds the workload currently deployed for flowName (any
+// kind, owned by the flow) and the flow version recorded on it ("" if
+// unknown).
+func runningWorkload(ctx context.Context, client kubernetes.Interface, namespace, flowName string) (kind workloadKind, name, version string, found bool) {
+	for _, o := range flowWorkloads(client, namespace, flowName) {
+		obj, err := o.get(ctx, o.obj)
+		if err != nil || !managedBy(obj.GetLabels(), flowName) || obj.GetDeletionTimestamp() != nil {
+			continue
+		}
+		return o.kind, o.obj, obj.GetAnnotations()[flowVersionKey], true
+	}
+	return kindNone, "", "", false
 }
 
 // listFlowNamesInCluster returns the flow names found on the
@@ -537,7 +893,11 @@ func restartPolicyFromSpec(spec *flowpipev1.FlowSpec) corev1.RestartPolicy {
 	}
 }
 
-func runtimeEnv(observabilityEnabled bool, otelEndpoint string, extraEnv map[string]string) []corev1.EnvVar {
+// runtimeEnv returns the runtime container env: controller-set telemetry
+// variables, then the spec's env vars the policy allows (never overriding a
+// controller-set one), then variables the controller enforces last so
+// nothing before them can override them.
+func runtimeEnv(observabilityEnabled bool, otelEndpoint string, specEnv []corev1.EnvVar) []corev1.EnvVar {
 	env := []corev1.EnvVar{
 		{Name: "FLOWPIPE_OBSERVABILITY_ENABLED", Value: fmt.Sprintf("%t", observabilityEnabled)},
 	}
@@ -553,29 +913,23 @@ func runtimeEnv(observabilityEnabled bool, otelEndpoint string, extraEnv map[str
 			},
 		)
 	}
-
-	if len(extraEnv) == 0 {
-		return env
+	enforced := []corev1.EnvVar{
+		// Plugins only load from the image's plugin directory.
+		{Name: allowAbsolutePluginPathsEnv, Value: "0"},
 	}
 
-	existing := make(map[string]struct{}, len(env))
-	for _, entry := range env {
+	existing := make(map[string]struct{}, len(env)+len(enforced))
+	for _, entry := range append(env, enforced...) {
 		existing[entry.Name] = struct{}{}
 	}
-
-	keys := make([]string, 0, len(extraEnv))
-	for key := range extraEnv {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if _, ok := existing[key]; ok {
+	for _, entry := range specEnv {
+		if _, ok := existing[entry.Name]; ok {
 			continue
 		}
-		env = append(env, corev1.EnvVar{Name: key, Value: extraEnv[key]})
+		env = append(env, entry)
 	}
 
-	return env
+	return append(env, enforced...)
 }
 
 // podTemplateParams carries everything needed to build a runtime pod.
@@ -599,6 +953,7 @@ type podTemplateParams struct {
 // The restricted security context is applied last so neither the spec nor
 // any option can weaken it.
 func runtimePodTemplate(p podTemplateParams) corev1.PodTemplateSpec {
+	specEnv, _ := p.policy.specEnv(p.env)
 	template := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels: map[string]string{
@@ -616,7 +971,7 @@ func runtimePodTemplate(p podTemplateParams) corev1.PodTemplateSpec {
 					Image:           p.image,
 					ImagePullPolicy: p.imagePullPolicy,
 					Args:            []string{runtimeConfigPath},
-					Env:             runtimeEnv(p.observabilityEnabled, p.otelEndpoint, p.env),
+					Env:             runtimeEnv(p.observabilityEnabled, p.otelEndpoint, specEnv),
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      "flow-config",
@@ -638,9 +993,15 @@ func runtimePodTemplate(p podTemplateParams) corev1.PodTemplateSpec {
 			},
 		},
 	}
+	// The runtime drains for up to 10s on SIGTERM; the grace period must
+	// cover that (default 30s).
+	if p.policy.TerminationGracePeriod > 0 {
+		seconds := int64(p.policy.TerminationGracePeriod / time.Second)
+		template.Spec.TerminationGracePeriodSeconds = &seconds
+	}
 	applyResourceIntent(&template, p.resources)
 	applyKubernetesOptions(&template, p.options, p.policy)
-	applyRestrictedSecurity(&template)
+	applyRestrictedSecurity(&template, p.policy.TmpSizeLimit)
 	return template
 }
 
@@ -742,6 +1103,25 @@ func applyResourceIntent(template *corev1.PodTemplateSpec, intent *flowpipev1.Re
 			container.Resources.Limits[key] = value
 		}
 	}
+}
+
+// ParseTmpSizeLimit parses the /tmp sizeLimit setting: empty or zero means
+// unlimited (nil).
+func ParseTmpSizeLimit(v string) (*resource.Quantity, error) {
+	if v == "" {
+		return nil, nil
+	}
+	q, err := resource.ParseQuantity(v)
+	if err != nil {
+		return nil, fmt.Errorf("invalid /tmp size limit %q: %w", v, err)
+	}
+	if q.Sign() < 0 {
+		return nil, fmt.Errorf("invalid /tmp size limit %q: must not be negative", v)
+	}
+	if q.IsZero() {
+		return nil, nil
+	}
+	return &q, nil
 }
 
 func int32Ptr(v int32) *int32 {

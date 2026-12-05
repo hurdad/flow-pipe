@@ -18,7 +18,8 @@ func TestEnsureRuntimeCreatesDeployment(t *testing.T) {
 	spec := &flowpipev1.FlowSpec{
 		Name: "noop-observability",
 		Env: map[string]string{
-			"FLOWPIPE_CUSTOM_ENV": "enabled",
+			"CUSTOM_ENV":          "enabled",
+			"FLOWPIPE_CUSTOM_ENV": "denied",
 		},
 		Kubernetes: &flowpipev1.KubernetesSettings{
 			Image: &image,
@@ -61,8 +62,15 @@ func TestEnsureRuntimeCreatesDeployment(t *testing.T) {
 	}
 
 	seenCustomEnv := false
+	env := deploy.Spec.Template.Spec.Containers[0].Env
+	if last := env[len(env)-1]; last.Name != allowAbsolutePluginPathsEnv || last.Value != "0" {
+		t.Fatalf("absolute plugin paths must be disabled last, env: %v", env)
+	}
 	for _, entry := range deploy.Spec.Template.Spec.Containers[0].Env {
-		if entry.Name == "FLOWPIPE_CUSTOM_ENV" && entry.Value == "enabled" {
+		if entry.Name == "FLOWPIPE_CUSTOM_ENV" {
+			t.Fatal("FLOWPIPE_* spec env vars must be dropped")
+		}
+		if entry.Name == "CUSTOM_ENV" && entry.Value == "enabled" {
 			seenCustomEnv = true
 			break
 		}
@@ -316,6 +324,7 @@ func TestEnsureRuntimeUpdatesDeployment(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "update-runtime-config",
 			Namespace: "default",
+			Labels:    map[string]string{flowLabelKey: "update-runtime"},
 		},
 		Data: map[string]string{
 			runtimeConfigKey: "previous",
@@ -329,9 +338,12 @@ func TestEnsureRuntimeUpdatesDeployment(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "update-runtime-runtime",
 			Namespace: "default",
+			// Owned by the flow (ownership is checked before any update),
+			// but with a stale selector/template.
 			Labels: map[string]string{
-				flowLabelKey: "stale",
+				flowLabelKey: "update-runtime",
 			},
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Selector: &metav1.LabelSelector{
@@ -391,6 +403,12 @@ func TestEnsureRuntimeUpdatesDeployment(t *testing.T) {
 	}
 	if got := updatedDeployment.Spec.Template.Spec.Containers[0].Image; got != image {
 		t.Fatalf("expected updated image %q, got %q", image, got)
+	}
+	if got := updatedDeployment.Annotations["deployment.kubernetes.io/revision"]; got != "3" {
+		t.Fatalf("annotations set by others must be kept, got %v", updatedDeployment.Annotations)
+	}
+	if updatedDeployment.Annotations[templateChecksumKey] == "" {
+		t.Fatalf("template checksum annotation missing: %v", updatedDeployment.Annotations)
 	}
 	if got := updatedDeployment.Labels[flowLabelKey]; got != "update-runtime" {
 		t.Fatalf("expected updated label %q, got %q", "update-runtime", got)

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,12 +56,16 @@ type fakeStore struct {
 	getCalls  map[string]int
 	statusErr error
 	statuses  map[string]*flowpipev1.FlowStatus
-	watch     *fakeWatch   // returned by WatchFlows once pending is empty
-	pending   []*fakeWatch // returned (in order) by the first WatchFlows calls
-	rev       int64        // revision reported by ListFlows
-	lists     int
-	watchRevs []int64     // fromRevision of every WatchFlows call
-	notify    chan string // receives the flow name after every GetActiveFlow
+	writes    int // successful UpdateStatus calls
+
+	getStatusErr error
+	statusReads  int
+	watch        *fakeWatch   // returned by WatchFlows once pending is empty
+	pending      []*fakeWatch // returned (in order) by the first WatchFlows calls
+	rev          int64        // revision reported by ListFlows
+	lists        int
+	watchRevs    []int64     // fromRevision of every WatchFlows call
+	notify       chan string // receives the flow name after every GetActiveFlow
 }
 
 func newFakeStore() *fakeStore {
@@ -128,10 +133,29 @@ func (s *fakeStore) UpdateStatus(_ context.Context, name string, st *flowpipev1.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.statuses[name] = st
+	s.writes++
 	return nil
 }
 
+func (s *fakeStore) GetStatus(_ context.Context, name string) (*flowpipev1.FlowStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.getStatusErr != nil {
+		return nil, s.getStatusErr
+	}
+	s.statusReads++
+	return s.statuses[name], nil
+}
+
+func (s *fakeStore) Ping(context.Context) error { return nil }
+
 func (s *fakeStore) Close() error { return nil }
+
+func (s *fakeStore) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
+}
 
 func (s *fakeStore) status(name string) *flowpipev1.FlowStatus {
 	s.mu.Lock()
@@ -484,7 +508,7 @@ func TestReconcileTimeout(t *testing.T) {
 	c := newTestController(st, NewMemoryQueue(), kube, 1, WithReconcileTimeout(50*time.Millisecond))
 	// Observe the deadline through the store context.
 	c.store = deadlineStore{fakeStore: st, saw: func(ok bool) { mu.Lock(); sawDeadline = ok; mu.Unlock() }}
-	if err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
+	if _, err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -496,7 +520,7 @@ func TestReconcileTimeout(t *testing.T) {
 
 	// Disabled: no deadline.
 	c.reconcileTimeout = 0
-	if err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
+	if _, err := c.reconcileWithTimeout(context.Background(), "slow"); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -532,7 +556,7 @@ func TestReconcileErrors(t *testing.T) {
 
 	t.Run("delete runtime", func(t *testing.T) {
 		kube := fake.NewSimpleClientset()
-		kube.PrependReactor("delete", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		kube.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api unavailable")
 		})
 		c := newTestController(newFakeStore(), NewMemoryQueue(), kube, 1)
@@ -543,10 +567,25 @@ func TestReconcileErrors(t *testing.T) {
 
 	t.Run("ensure runtime", func(t *testing.T) {
 		st := newFakeStore()
+		st.active["s"] = []activeResult{{spec: streamingSpec("s"), version: 1}}
+		kube := fake.NewSimpleClientset()
+		kube.PrependReactor("create", "deployments", failOn("create", "deployments"))
+		c := newTestController(st, NewMemoryQueue(), kube, 1)
+		if err := c.reconcile(ctx, "s"); err == nil {
+			t.Fatal("expected create error")
+		}
+	})
+
+	t.Run("missing image without default sets FAILED", func(t *testing.T) {
+		st := newFakeStore()
 		st.active["noimage"] = []activeResult{{spec: &flowpipev1.FlowSpec{Name: "noimage"}, version: 1}}
 		c := newTestController(st, NewMemoryQueue(), fake.NewSimpleClientset(), 1)
-		if err := c.reconcile(ctx, "noimage"); err == nil {
-			t.Fatal("expected missing image error")
+		if err := c.reconcile(ctx, "noimage"); err != nil {
+			t.Fatalf("missing image must not be retried: %v", err)
+		}
+		got := st.status("noimage")
+		if got.GetState() != flowpipev1.FlowState_FLOW_STATE_FAILED || !strings.Contains(got.GetMessage(), "runtime image is required") {
+			t.Fatalf("status: %v", got)
 		}
 	})
 
@@ -700,7 +739,7 @@ func TestDeleteRuntimeResources(t *testing.T) {
 	}
 
 	// Every delete fails: all five errors are joined.
-	kube = fake.NewSimpleClientset()
+	kube = fake.NewSimpleClientset(ownedObjects("ns", "f")...)
 	for _, r := range []string{"deployments", "daemonsets", "jobs", "cronjobs", "configmaps"} {
 		kube.PrependReactor("delete", r, failOn("delete", r))
 	}
@@ -850,7 +889,8 @@ func TestApplyJobRecreatesOnlyWhenSpecChanges(t *testing.T) {
 		t.Fatalf("unchanged job must not be deleted, got %d deletes", n)
 	}
 
-	// Changed spec: deleted (background propagation) and recreated.
+	// Changed spec: deleted (foreground propagation: the Job only goes away
+	// once its pods are gone) and recreated once it is gone.
 	newImage := "runtime:v2"
 	spec.Kubernetes.Image = &newImage
 	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err != nil {
@@ -868,8 +908,8 @@ func TestApplyJobRecreatesOnlyWhenSpecChanges(t *testing.T) {
 	}
 	for _, a := range kube.Actions() {
 		if d, ok := a.(k8stesting.DeleteActionImpl); ok && d.GetResource().Resource == "jobs" {
-			if p := d.DeleteOptions.PropagationPolicy; p == nil || *p != metav1.DeletePropagationBackground {
-				t.Fatalf("job delete must use background propagation: %v", p)
+			if p := d.DeleteOptions.PropagationPolicy; p == nil || *p != metav1.DeletePropagationForeground {
+				t.Fatalf("job delete must use foreground propagation: %v", p)
 			}
 		}
 	}
@@ -886,15 +926,19 @@ func TestApplyJobErrors(t *testing.T) {
 	t.Run("terminating", func(t *testing.T) {
 		now := metav1.Now()
 		kube := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-			Name: "job", Namespace: "ns", DeletionTimestamp: &now, Finalizers: []string{"x"}}})
-		if _, err := ensureRuntime(ctx, kube, "ns", newSpec(image), "", false, "", RuntimePolicy{}); err == nil {
-			t.Fatal("terminating job must be retried later")
+			Name: "job", Namespace: "ns", DeletionTimestamp: &now, Finalizers: []string{"x"},
+			Labels: map[string]string{flowLabelKey: "job"}}})
+		_, err := ensureRuntime(ctx, kube, "ns", newSpec(image), "", false, "", RuntimePolicy{})
+		var waiting *requeueError
+		if !errors.As(err, &waiting) || waiting.after <= 0 {
+			t.Fatalf("terminating job must be requeued, got %v", err)
 		}
 	})
 
-	for _, verb := range []string{"delete", "create"} {
+	for _, verb := range []string{"delete", "create", "get"} {
 		t.Run(verb, func(t *testing.T) {
-			kube := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "ns"}})
+			kube := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "ns",
+				Labels: map[string]string{flowLabelKey: "job"}}})
 			kube.PrependReactor(verb, "jobs", failOn(verb, "jobs"))
 			if _, err := ensureRuntime(ctx, kube, "ns", newSpec(image), "", false, "", RuntimePolicy{}); err == nil {
 				t.Fatalf("%s failure must propagate", verb)
@@ -957,8 +1001,8 @@ func TestEnsureRuntimeRemovesWorkloadsOfPreviousMode(t *testing.T) {
 	apply()
 	only("deployment")
 
-	// A failing delete of the stale kind is reported.
-	kube.PrependReactor("delete", "cronjobs", failOn("delete", "cronjobs"))
+	// A failing lookup of a stale kind is reported.
+	kube.PrependReactor("get", "cronjobs", failOn("get", "cronjobs"))
 	if _, err := ensureRuntime(ctx, kube, "ns", spec, "", false, "", RuntimePolicy{}); err == nil {
 		t.Fatal("expected stale workload delete error")
 	}

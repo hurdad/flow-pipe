@@ -23,6 +23,8 @@ const (
 	WatchDeleted WatchEventType = "DELETED"
 )
 
+// WatchEvent reports a change to a flow's active version. Flow only carries
+// the name (Spec is nil): consumers re-read the store.
 type WatchEvent struct {
 	Type WatchEventType
 	Flow *flowpipev1.Flow
@@ -49,7 +51,8 @@ type WatchStream interface {
 
 type Store interface {
 	// ListFlows returns all flows (used for controller sync) together with
-	// the store revision the listing was read at.
+	// the store revision the listing was read at. A flow whose spec cannot
+	// be read is returned with a nil Spec.
 	ListFlows(ctx context.Context) ([]*flowpipev1.Flow, int64, error)
 
 	// WatchFlows watches for changes to flows (desired state), starting at
@@ -63,6 +66,12 @@ type Store interface {
 		ctx context.Context,
 		name string,
 	) (*flowpipev1.FlowSpec, uint64, error)
+
+	// GetStatus returns the flow's stored status, or nil if none is stored.
+	GetStatus(ctx context.Context, name string) (*flowpipev1.FlowStatus, error)
+
+	// Ping reports whether the store is reachable (used for readiness).
+	Ping(ctx context.Context) error
 
 	// UpdateStatus updates the controller-owned flow status. It returns
 	// ErrFlowNotFound (and writes nothing) if the flow no longer exists.

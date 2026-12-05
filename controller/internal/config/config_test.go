@@ -25,7 +25,10 @@ func TestLoadDefaults(t *testing.T) {
 		"FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS", "FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT",
 		"FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES", "FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS",
 		"FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES", "FLOW_CONTROLLER_RESYNC_INTERVAL",
-		"FLOW_CONTROLLER_RECONCILE_TIMEOUT",
+		"FLOW_CONTROLLER_RECONCILE_TIMEOUT", "FLOW_CONTROLLER_RUNTIME_DEFAULT_IMAGE",
+		"FLOW_CONTROLLER_RUNTIME_RESERVED_LABEL_KEYS", "FLOW_CONTROLLER_RUNTIME_DENIED_ENV_PREFIXES",
+		"FLOW_CONTROLLER_RUNTIME_TMP_SIZE_LIMIT", "FLOW_CONTROLLER_RUNTIME_TERMINATION_GRACE_PERIOD",
+		"FLOW_CONTROLLER_HEALTH_ADDR",
 	} {
 		t.Setenv(k, "")
 	}
@@ -50,8 +53,13 @@ func TestLoadDefaults(t *testing.T) {
 		RuntimeAllowedImagePrefixes:    []string{},
 		RuntimeAllowedImagePullSecrets: []string{},
 		RuntimeAllowedRuntimeClasses:   []string{},
+		RuntimeReservedLabelKeys:       []string{},
+		RuntimeDeniedEnvPrefixes:       []string{},
+		RuntimeTmpSizeLimit:            "1Gi",
+		RuntimeTerminationGracePeriod:  30 * time.Second,
 		ResyncInterval:                 10 * time.Minute,
 		ReconcileTimeout:               60 * time.Second,
+		HealthAddr:                     ":8081",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("defaults mismatch\n got: %+v\nwant: %+v", got, want)
@@ -185,5 +193,26 @@ func TestLoadRuntimePolicyAndTimings(t *testing.T) {
 	}
 	if got.ResyncInterval != 5*time.Minute || got.ReconcileTimeout != 20*time.Second {
 		t.Fatalf("timings: resync=%v reconcile=%v", got.ResyncInterval, got.ReconcileTimeout)
+	}
+}
+
+func TestLoadRuntimePodSettingsAndHealth(t *testing.T) {
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_DEFAULT_IMAGE", "ghcr.io/acme/runtime:1")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_RESERVED_LABEL_KEYS", "team, acme.io/")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_DENIED_ENV_PREFIXES", "AWS_,GOOGLE_")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_TMP_SIZE_LIMIT", "256Mi")
+	t.Setenv("FLOW_CONTROLLER_RUNTIME_TERMINATION_GRACE_PERIOD", "45s")
+	t.Setenv("FLOW_CONTROLLER_HEALTH_ADDR", "")
+
+	got := load(newFlagSet(), []string{"-health-addr=127.0.0.1:9000", "-runtime-termination-grace-period=1m"})
+	if got.RuntimeDefaultImage != "ghcr.io/acme/runtime:1" || got.RuntimeTmpSizeLimit != "256Mi" {
+		t.Fatalf("strings: %+v", got)
+	}
+	if !reflect.DeepEqual(got.RuntimeReservedLabelKeys, []string{"team", "acme.io/"}) ||
+		!reflect.DeepEqual(got.RuntimeDeniedEnvPrefixes, []string{"AWS_", "GOOGLE_"}) {
+		t.Fatalf("lists: %q %q", got.RuntimeReservedLabelKeys, got.RuntimeDeniedEnvPrefixes)
+	}
+	if got.RuntimeTerminationGracePeriod != time.Minute || got.HealthAddr != "127.0.0.1:9000" {
+		t.Fatalf("grace=%v health=%q", got.RuntimeTerminationGracePeriod, got.HealthAddr)
 	}
 }

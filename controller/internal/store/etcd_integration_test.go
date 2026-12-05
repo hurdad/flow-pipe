@@ -97,7 +97,8 @@ func TestEtcdStoreListAndGet(t *testing.T) {
 	putSpec(t, raw, "beta", 1, &flowpipev1.FlowSpec{Name: "beta", Version: 1})
 	put(t, raw, activeKey("beta"), "1")
 
-	// skipped by ListFlows: unparseable version, missing spec, corrupt spec
+	// listed with a nil spec (reconcile reports the problem): unparseable
+	// version, missing spec, corrupt spec
 	put(t, raw, activeKey("badversion"), "not-a-number")
 	put(t, raw, activeKey("nospec"), "7")
 	put(t, raw, activeKey("corrupt"), "1")
@@ -119,12 +120,23 @@ func TestEtcdStoreListAndGet(t *testing.T) {
 		names = append(names, f.Name)
 	}
 	sort.Strings(names)
-	if fmt.Sprint(names) != "[alpha beta]" {
+	if fmt.Sprint(names) != "[alpha badversion beta corrupt nospec]" {
 		t.Fatalf("ListFlows names: %v", names)
 	}
 	for _, f := range flows {
-		if f.Name == "alpha" && f.Spec.GetVersion() != 2 {
-			t.Fatalf("alpha should resolve the active version 2, got %d", f.Spec.GetVersion())
+		switch f.Name {
+		case "alpha":
+			if f.Spec.GetVersion() != 2 {
+				t.Fatalf("alpha should resolve the active version 2, got %d", f.Spec.GetVersion())
+			}
+		case "beta":
+			if f.Spec.GetVersion() != 1 {
+				t.Fatalf("beta spec: %v", f.Spec)
+			}
+		default:
+			if f.Spec != nil {
+				t.Fatalf("%s: unreadable spec must be nil, got %v", f.Name, f.Spec)
+			}
 		}
 	}
 
@@ -212,18 +224,22 @@ func TestEtcdStoreWatchFlows(t *testing.T) {
 
 	putSpec(t, raw, "gamma", 1, &flowpipev1.FlowSpec{Name: "gamma", Version: 1})
 	put(t, raw, activeKey("gamma"), "1")
-	if ev := next(); ev.Type != WatchAdded || ev.Flow.Name != "gamma" || ev.Flow.Spec.GetVersion() != 1 {
+	if ev := next(); ev.Type != WatchAdded || ev.Flow.Name != "gamma" || ev.Flow.Spec != nil {
 		t.Fatalf("add: %+v", ev)
 	}
 
 	putSpec(t, raw, "gamma", 2, &flowpipev1.FlowSpec{Name: "gamma", Version: 2})
 	put(t, raw, activeKey("gamma"), "2")
-	if ev := next(); ev.Type != WatchUpdated || ev.Flow.Spec.GetVersion() != 2 {
+	if ev := next(); ev.Type != WatchUpdated || ev.Flow.Name != "gamma" {
 		t.Fatalf("update: %+v", ev)
 	}
 
-	// Active pointer with an unparseable version: fetch fails, event dropped.
+	// An unparseable active pointer is still reported: the event does not
+	// depend on reading the spec.
 	put(t, raw, activeKey("broken"), "nope")
+	if ev := next(); ev.Type != WatchAdded || ev.Flow.Name != "broken" {
+		t.Fatalf("broken: %+v", ev)
+	}
 
 	if _, err := raw.Delete(context.Background(), activeKey("gamma")); err != nil {
 		t.Fatal(err)
@@ -357,5 +373,69 @@ func TestEtcdStoreErrorsAfterClose(t *testing.T) {
 	}
 	if err := st.UpdateStatus(ctx, "x", &flowpipev1.FlowStatus{}); err == nil {
 		t.Fatal("UpdateStatus after Close: expected error")
+	}
+	if _, err := st.GetStatus(ctx, "x"); err == nil {
+		t.Fatal("GetStatus after Close: expected error")
+	}
+	if err := st.Ping(ctx); err == nil {
+		t.Fatal("Ping after Close: expected error")
+	}
+}
+
+// ListFlows must batch its reads (etcd allows 128 ops per transaction) and
+// never read version history.
+func TestEtcdStoreListFlowsBatchesAndSkipsHistory(t *testing.T) {
+	st, raw := newTestStore(t)
+	ctx := context.Background()
+
+	const n = 300 // > 2 transactions of maxTxnOps
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("f%03d", i)
+		putSpec(t, raw, name, 1, &flowpipev1.FlowSpec{Name: name, Version: 1})
+		putSpec(t, raw, name, 2, &flowpipev1.FlowSpec{Name: name, Version: 2})
+		put(t, raw, activeKey(name), "2")
+	}
+	flows, _, err := st.ListFlows(ctx)
+	if err != nil {
+		t.Fatalf("ListFlows: %v", err)
+	}
+	if len(flows) != n {
+		t.Fatalf("expected %d flows, got %d", n, len(flows))
+	}
+	for _, f := range flows {
+		if f.Spec.GetVersion() != 2 || f.Spec.GetName() != f.Name {
+			t.Fatalf("%s: wrong spec %v", f.Name, f.Spec)
+		}
+	}
+
+	// Empty store: no transactions needed.
+	st2, _ := newTestStore(t)
+	if flows, _, err := st2.ListFlows(ctx); err != nil || len(flows) != 0 {
+		t.Fatalf("empty ListFlows: %v %v", flows, err)
+	}
+}
+
+func TestEtcdStoreGetStatusAndPing(t *testing.T) {
+	st, raw := newTestStore(t)
+	ctx := context.Background()
+
+	if err := st.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if got, err := st.GetStatus(ctx, "alpha"); err != nil || got != nil {
+		t.Fatalf("missing status: %v %v", got, err)
+	}
+	put(t, raw, activeKey("alpha"), "1")
+	want := &flowpipev1.FlowStatus{State: flowpipev1.FlowState_FLOW_STATE_RUNNING, Message: "up", ActiveVersion: 1}
+	if err := st.UpdateStatus(ctx, "alpha", want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetStatus(ctx, "alpha")
+	if err != nil || !proto.Equal(got, want) {
+		t.Fatalf("GetStatus: %v %v", got, err)
+	}
+	put(t, raw, statusKey("alpha"), "\xff\xff")
+	if _, err := st.GetStatus(ctx, "alpha"); err == nil {
+		t.Fatal("corrupt status: expected error")
 	}
 }

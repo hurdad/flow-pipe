@@ -91,6 +91,42 @@ func load(fs *flag.FlagSet, args []string) Config {
 			"comma-separated runtime classes flow specs may select (empty: none, \"*\": any)",
 		)
 
+		runtimeDefaultImage = fs.String(
+			"runtime-default-image",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_DEFAULT_IMAGE", ""),
+			"runtime image for flows that set no spec.kubernetes.image (still subject to the image allow-list; empty: such flows fail)",
+		)
+
+		runtimeReservedLabelKeys = fs.String(
+			"runtime-reserved-label-keys",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_RESERVED_LABEL_KEYS", ""),
+			"comma-separated pod label keys flow specs may not set, added to the built-ins (flowpipe.io/*, app.kubernetes.io/*, app); an entry ending in \"/\" reserves a key prefix",
+		)
+
+		runtimeDeniedEnvPrefixes = fs.String(
+			"runtime-denied-env-prefixes",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_DENIED_ENV_PREFIXES", ""),
+			"comma-separated env var name prefixes flow specs may not set, added to the built-ins (LD_, FLOWPIPE_, FLOW_PIPE_)",
+		)
+
+		runtimeTmpSizeLimit = fs.String(
+			"runtime-tmp-size-limit",
+			envOrDefault("FLOW_CONTROLLER_RUNTIME_TMP_SIZE_LIMIT", "1Gi"),
+			"sizeLimit of the runtime pods' /tmp emptyDir (Kubernetes quantity; empty or 0: unlimited)",
+		)
+
+		runtimeTerminationGracePeriod = fs.Duration(
+			"runtime-termination-grace-period",
+			envDurationOrDefault("FLOW_CONTROLLER_RUNTIME_TERMINATION_GRACE_PERIOD", 30*time.Second),
+			"terminationGracePeriodSeconds of runtime pods (0: Kubernetes default)",
+		)
+
+		healthAddr = fs.String(
+			"health-addr",
+			envOrDefault("FLOW_CONTROLLER_HEALTH_ADDR", ":8081"),
+			"listen address for /healthz and /readyz (empty disables)",
+		)
+
 		resyncInterval = fs.Duration(
 			"resync-interval",
 			envDurationOrDefault("FLOW_CONTROLLER_RESYNC_INTERVAL", 10*time.Minute),
@@ -157,6 +193,12 @@ func load(fs *flag.FlagSet, args []string) Config {
 		RuntimeAllowedImagePrefixes:    splitComma(*runtimeAllowedImagePrefixes),
 		RuntimeAllowedImagePullSecrets: splitComma(*runtimeAllowedImagePullSecrets),
 		RuntimeAllowedRuntimeClasses:   splitComma(*runtimeAllowedRuntimeClasses),
+		RuntimeDefaultImage:            *runtimeDefaultImage,
+		RuntimeReservedLabelKeys:       splitComma(*runtimeReservedLabelKeys),
+		RuntimeDeniedEnvPrefixes:       splitComma(*runtimeDeniedEnvPrefixes),
+		RuntimeTmpSizeLimit:            *runtimeTmpSizeLimit,
+		RuntimeTerminationGracePeriod:  *runtimeTerminationGracePeriod,
+		HealthAddr:                     *healthAddr,
 		ResyncInterval:                 *resyncInterval,
 		ReconcileTimeout:               *reconcileTimeout,
 		ObservabilityEnabled:           *observabilityEnabled,

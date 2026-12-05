@@ -4,15 +4,18 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hurdad/flow-pipe/controller/internal/observability"
 	"github.com/hurdad/flow-pipe/controller/internal/store"
+	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -35,6 +38,16 @@ type Controller struct {
 	reconcileTimeout time.Duration
 	watchBackoffMin  time.Duration
 	watchBackoffMax  time.Duration
+	podFailureGrace  time.Duration
+
+	// runtimeCache is set while the runtime informers of the current Run
+	// are synced (nil otherwise: reads go to the API).
+	runtimeCache atomic.Pointer[runtimeCache]
+
+	// flowStates is the last derived state of every flow reconciled in the
+	// current Run, reported by the flow_controller_flows gauge.
+	statesMu   sync.Mutex
+	flowStates map[string]flowpipev1.FlowState
 
 	runtimeNamespace     string
 	observabilityEnabled bool
@@ -49,6 +62,7 @@ type Controller struct {
 	watchEvents      metric.Int64Counter
 	queueDepth       metric.Int64ObservableGauge
 	queueLagSeconds  metric.Float64Histogram
+	flowsByState     metric.Int64ObservableGauge
 }
 
 // Default tunables; see the corresponding Option.
@@ -84,6 +98,13 @@ func WithWatchBackoff(minDelay, maxDelay time.Duration) Option {
 		c.watchBackoffMin = minDelay
 		c.watchBackoffMax = maxDelay
 	}
+}
+
+// WithPodFailureGrace sets how long a runtime pod may be in a failing
+// waiting state (CrashLoopBackOff, ImagePullBackOff, ...) before the flow is
+// reported FAILED. <= 0 reports it immediately.
+func WithPodFailureGrace(d time.Duration) Option {
+	return func(c *Controller) { c.podFailureGrace = d }
 }
 
 // New creates a new controller instance.
@@ -125,6 +146,10 @@ func New(
 		"flow_controller_queue_lag_seconds",
 		metric.WithDescription("time spent waiting in the controller work queue in seconds"),
 	)
+	flowsByState, _ := meter.Int64ObservableGauge(
+		"flow_controller_flows",
+		metric.WithDescription("number of flows by derived state (attribute state), as last reconciled by the leader"),
+	)
 
 	c := &Controller{
 		store:                store,
@@ -142,6 +167,9 @@ func New(
 		watchEvents:          watchEvents,
 		queueDepth:           queueDepth,
 		queueLagSeconds:      queueLagSeconds,
+		flowsByState:         flowsByState,
+		flowStates:           map[string]flowpipev1.FlowState{},
+		podFailureGrace:      DefaultPodFailureGrace,
 		resyncInterval:       DefaultResyncInterval,
 		reconcileTimeout:     DefaultReconcileTimeout,
 		watchBackoffMin:      defaultWatchBackoffMin,
@@ -161,14 +189,47 @@ func New(
 	if _, err := meter.RegisterCallback(
 		func(ctx context.Context, observer metric.Observer) error {
 			observer.ObserveInt64(queueDepth, int64(c.currentQueue().Len()))
+			for state, n := range c.stateCounts() {
+				observer.ObserveInt64(flowsByState, n, metric.WithAttributes(attribute.String("state", state.String())))
+			}
 			return nil
 		},
 		queueDepth,
+		flowsByState,
 	); err != nil {
-		logger.Error(context.Background(), "failed to register queue depth metric callback", slog.Any("error", err))
+		logger.Error(context.Background(), "failed to register controller metric callbacks", slog.Any("error", err))
 	}
 
 	return c
+}
+
+// setFlowState records name's derived state for the flows gauge.
+func (c *Controller) setFlowState(name string, state flowpipev1.FlowState) {
+	c.statesMu.Lock()
+	defer c.statesMu.Unlock()
+	c.flowStates[name] = state
+}
+
+// forgetFlowState drops a deleted flow from the flows gauge.
+func (c *Controller) forgetFlowState(name string) {
+	c.statesMu.Lock()
+	defer c.statesMu.Unlock()
+	delete(c.flowStates, name)
+}
+
+// stateCounts returns the number of flows in every state (zero included,
+// so a gauge drops to 0 when its last flow leaves the state).
+func (c *Controller) stateCounts() map[flowpipev1.FlowState]int64 {
+	counts := make(map[flowpipev1.FlowState]int64, len(flowpipev1.FlowState_name))
+	for v := range flowpipev1.FlowState_name {
+		counts[flowpipev1.FlowState(v)] = 0
+	}
+	c.statesMu.Lock()
+	defer c.statesMu.Unlock()
+	for _, state := range c.flowStates {
+		counts[state]++
+	}
+	return counts
 }
 
 // currentQueue returns the queue of the current (or last) Run.
@@ -187,7 +248,18 @@ func (c *Controller) beginRun() WorkQueue {
 		c.queue = NewMemoryQueue()
 	}
 	c.runs++
+
+	// A new term starts from scratch: the previous term's view may be stale.
+	c.resetFlowStates()
 	return c.queue
+}
+
+// resetFlowStates empties the flows gauge (a new term, or a standby that
+// must not keep reporting the last term's flows).
+func (c *Controller) resetFlowStates() {
+	c.statesMu.Lock()
+	defer c.statesMu.Unlock()
+	c.flowStates = map[string]flowpipev1.FlowState{}
 }
 
 // Run starts the controller event loop and blocks until context cancellation.
@@ -216,6 +288,11 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 
 	var wg sync.WaitGroup
+
+	// ------------------------------------------------------------
+	// Watch runtime workloads and pods: their changes update flow status.
+	// ------------------------------------------------------------
+	waitInformers := c.startRuntimeInformers(ctx, queue)
 
 	// ------------------------------------------------------------
 	// Start watch loop: watches from the listing revision, re-lists
@@ -251,6 +328,8 @@ func (c *Controller) Run(ctx context.Context) error {
 	// Unblock workers waiting in Get, then wait for them and the watch.
 	queue.Shutdown()
 	wg.Wait()
+	waitInformers()
+	c.resetFlowStates()
 
 	c.logger.Info(ctx, "controller stopped")
 	return nil

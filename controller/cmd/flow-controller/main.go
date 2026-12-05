@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hurdad/flow-pipe/controller/internal/config"
 	"github.com/hurdad/flow-pipe/controller/internal/controller"
@@ -110,6 +115,25 @@ func run(ctx context.Context, cfg config.Config, d deps) error {
 	defer st.Close()
 
 	// --------------------------------------------------
+	// Health endpoints (liveness / readiness)
+	// --------------------------------------------------
+	if cfg.HealthAddr != "" {
+		stopHealth, err := serveHealth(cfg.HealthAddr, st, logger)
+		if err != nil {
+			return fmt.Errorf("health endpoint: %w", err)
+		}
+		defer stopHealth()
+	}
+
+	// --------------------------------------------------
+	// Runtime policy
+	// --------------------------------------------------
+	policy, err := runtimePolicy(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+
+	// --------------------------------------------------
 	// Create work queue
 	// --------------------------------------------------
 	queue := controller.NewMemoryQueue()
@@ -136,7 +160,7 @@ func run(ctx context.Context, cfg config.Config, d deps) error {
 		cfg.ObservabilityEnabled,
 		cfg.OTLPEndpoint,
 		cfg.WorkerCount,
-		controller.WithRuntimePolicy(runtimePolicy(cfg)),
+		controller.WithRuntimePolicy(policy),
 		controller.WithResyncInterval(cfg.ResyncInterval),
 		controller.WithReconcileTimeout(cfg.ReconcileTimeout),
 	)
@@ -164,16 +188,118 @@ func run(ctx context.Context, cfg config.Config, d deps) error {
 	return nil
 }
 
-// runtimePolicy maps the runtime allow-list settings onto the controller's
-// RuntimePolicy.
-func runtimePolicy(cfg config.Config) controller.RuntimePolicy {
+// runtimePolicy maps the runtime settings onto the controller's
+// RuntimePolicy. Image prefixes are normalized to end at a name boundary
+// (see controller.NormalizeImagePrefixes); every changed prefix is logged.
+func runtimePolicy(ctx context.Context, cfg config.Config, logger observability.Logger) (controller.RuntimePolicy, error) {
+	tmpSizeLimit, err := controller.ParseTmpSizeLimit(cfg.RuntimeTmpSizeLimit)
+	if err != nil {
+		return controller.RuntimePolicy{}, err
+	}
+	prefixes, changed := controller.NormalizeImagePrefixes(cfg.RuntimeAllowedImagePrefixes)
+	for _, prefix := range changed {
+		logger.Warn(ctx, "runtime image prefix normalized to end at a path boundary",
+			slog.String("prefix", prefix), slog.String("normalized", prefix+"/"))
+	}
 	return controller.RuntimePolicy{
 		AllowedServiceAccounts:  cfg.RuntimeAllowedServiceAccounts,
 		DefaultServiceAccount:   cfg.RuntimeDefaultServiceAccount,
-		AllowedImagePrefixes:    cfg.RuntimeAllowedImagePrefixes,
+		AllowedImagePrefixes:    prefixes,
 		AllowedImagePullSecrets: cfg.RuntimeAllowedImagePullSecrets,
 		AllowedRuntimeClasses:   cfg.RuntimeAllowedRuntimeClasses,
+		DefaultImage:            cfg.RuntimeDefaultImage,
+		ReservedLabelKeys:       cfg.RuntimeReservedLabelKeys,
+		DeniedEnvPrefixes:       cfg.RuntimeDeniedEnvPrefixes,
+		TmpSizeLimit:            tmpSizeLimit,
+		TerminationGracePeriod:  cfg.RuntimeTerminationGracePeriod,
+	}, nil
+}
+
+// readinessTimeout bounds the store check behind /readyz.
+const readinessTimeout = time.Second
+
+// pinger is the part of the store readiness needs.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// healthHandler serves GET /healthz (200 while the process serves HTTP) and
+// GET /readyz (200 when the store answers within readinessTimeout). Leader
+// and standby instances are both ready: a standby must be able to take
+// over, which only needs the store.
+func healthHandler(st pinger) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
+		defer cancel()
+		if err := st.Ping(ctx); err != nil {
+			http.Error(w, "store unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	return mux
+}
+
+// serveHealth serves healthHandler on addr until the returned stop
+// function is called.
+func serveHealth(addr string, st pinger, logger observability.Logger) (stop func(), err error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
 	}
+	srv := &http.Server{
+		Handler:           healthHandler(st),
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error(context.Background(), "health endpoint stopped", slog.Any("error", err))
+		}
+	}()
+	logger.Info(context.Background(), "health endpoint listening", slog.String("addr", ln.Addr().String()))
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-done
+	}, nil
+}
+
+// termRunner runs one controller Run per leadership term and never lets two
+// overlap: a term that starts while the previous term's Run is still
+// draining (its context is cancelled, but workers finish their reconcile)
+// waits for it, so two Runs never reconcile concurrently in one process.
+type termRunner struct {
+	mu  sync.Mutex
+	run func(context.Context) error
+}
+
+// runTerm runs one term. It returns nil if the term ended (ctx cancelled)
+// before or while Run was running; only errors of a live term are
+// reported.
+func (t *termRunner) runTerm(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil // lost the lease while the previous term drained
+	}
+	if err := t.run(ctx); err != nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+// wait blocks until no term is running.
+func (t *termRunner) wait() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 }
 
 // runWithLeaderElection runs ctrl only while this instance holds the lease.
@@ -201,6 +327,7 @@ func runWithLeaderElection(
 
 	errCh := make(chan error, 1)
 	stoppedCh := make(chan struct{}, 1)
+	terms := &termRunner{run: ctrl.Run}
 
 	leaderConfig := leaderelection.LeaderElectionConfig{
 		Lock:            lock,
@@ -211,7 +338,7 @@ func runWithLeaderElection(
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(leaderCtx context.Context) {
 				logger.Info(leaderCtx, "leader election acquired", slog.String("identity", nodeName))
-				if err := ctrl.Run(leaderCtx); err != nil {
+				if err := terms.runTerm(leaderCtx); err != nil {
 					select {
 					case errCh <- err:
 					default:
@@ -248,6 +375,8 @@ func runWithLeaderElection(
 
 		select {
 		case <-ctx.Done():
+			// Let the last term's Run finish before the store is closed.
+			terms.wait()
 			return nil
 		case err := <-errCh:
 			return err
