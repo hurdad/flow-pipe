@@ -78,6 +78,13 @@ message KubernetesSettings {
 
   // Aggregate resource intent.
   optional Resources resources = 5;
+
+  // Number of runtime pods for Deployment-based streaming flows (default 1).
+  // Each replica is an independent copy of the whole flow: queues are
+  // in-process, so replicas only make sense when every replica's sources
+  // read disjoint data (e.g. a partitioned consumer group). Ignored for
+  // DaemonSet, Job and CronJob workloads.
+  optional uint32 replicas = 6;
 }
 
 // Kubernetes runtime options for flow workloads.
@@ -252,6 +259,9 @@ message QueueSpec {
   // Queue implementation type.
   optional QueueType type = 4;
 
+  // Removed with the durable queue implementation; never reuse.
+  reserved 5;
+  reserved "durable_path";
 }
 
 message QueueSchema {
@@ -310,6 +320,10 @@ enum QueueType {
 
   // In-memory bounded queue.
   QUEUE_TYPE_IN_MEMORY = 1;
+
+  // Removed with the durable queue implementation; never reuse.
+  reserved 2;
+  reserved "QUEUE_TYPE_DURABLE";
 
 }
 

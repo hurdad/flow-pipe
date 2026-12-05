@@ -748,7 +748,13 @@ type KubernetesSettings struct {
 	// Optional CPU affinity per stage.
 	CpuPinning map[string]*CpuSet `protobuf:"bytes,4,rep,name=cpu_pinning,json=cpuPinning,proto3" json:"cpu_pinning,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Aggregate resource intent.
-	Resources     *Resources `protobuf:"bytes,5,opt,name=resources,proto3,oneof" json:"resources,omitempty"`
+	Resources *Resources `protobuf:"bytes,5,opt,name=resources,proto3,oneof" json:"resources,omitempty"`
+	// Number of runtime pods for Deployment-based streaming flows (default 1).
+	// Each replica is an independent copy of the whole flow: queues are
+	// in-process, so replicas only make sense when every replica's sources
+	// read disjoint data (e.g. a partitioned consumer group). Ignored for
+	// DaemonSet, Job and CronJob workloads.
+	Replicas      *uint32 `protobuf:"varint,6,opt,name=replicas,proto3,oneof" json:"replicas,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -816,6 +822,13 @@ func (x *KubernetesSettings) GetResources() *Resources {
 		return x.Resources
 	}
 	return nil
+}
+
+func (x *KubernetesSettings) GetReplicas() uint32 {
+	if x != nil && x.Replicas != nil {
+		return *x.Replicas
+	}
+	return 0
 }
 
 // Kubernetes runtime options for flow workloads.
@@ -1538,20 +1551,22 @@ const file_flowpipe_v1_flow_proto_rawDesc = "" +
 	"_executionB\x10\n" +
 	"\x0e_observabilityB\r\n" +
 	"\v_kubernetesB\x15\n" +
-	"\x13_kubernetes_options\"\xb5\x03\n" +
+	"\x13_kubernetes_options\"\xe3\x03\n" +
 	"\x12KubernetesSettings\x12\x19\n" +
 	"\x05image\x18\x01 \x01(\tH\x00R\x05image\x88\x01\x01\x12H\n" +
 	"\x11image_pull_policy\x18\x02 \x01(\x0e2\x1c.flowpipe.v1.ImagePullPolicyR\x0fimagePullPolicy\x12A\n" +
 	"\x0erestart_policy\x18\x03 \x01(\x0e2\x1a.flowpipe.v1.RestartPolicyR\rrestartPolicy\x12P\n" +
 	"\vcpu_pinning\x18\x04 \x03(\v2/.flowpipe.v1.KubernetesSettings.CpuPinningEntryR\n" +
 	"cpuPinning\x129\n" +
-	"\tresources\x18\x05 \x01(\v2\x16.flowpipe.v1.ResourcesH\x01R\tresources\x88\x01\x01\x1aR\n" +
+	"\tresources\x18\x05 \x01(\v2\x16.flowpipe.v1.ResourcesH\x01R\tresources\x88\x01\x01\x12\x1f\n" +
+	"\breplicas\x18\x06 \x01(\rH\x02R\breplicas\x88\x01\x01\x1aR\n" +
 	"\x0fCpuPinningEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.flowpipe.v1.CpuSetR\x05value:\x028\x01B\b\n" +
 	"\x06_imageB\f\n" +
 	"\n" +
-	"_resources\"\xa9\x05\n" +
+	"_resourcesB\v\n" +
+	"\t_replicas\"\xa9\x05\n" +
 	"\x11KubernetesOptions\x12L\n" +
 	"\n" +
 	"pod_labels\x18\x01 \x03(\v2-.flowpipe.v1.KubernetesOptions.PodLabelsEntryR\tpodLabels\x12[\n" +
@@ -1600,14 +1615,14 @@ const file_flowpipe_v1_flow_proto_rawDesc = "" +
 	"\f_input_queueB\x0f\n" +
 	"\r_output_queueB\t\n" +
 	"\a_pluginB\x14\n" +
-	"\x12_realtime_priority\"\xb7\x01\n" +
+	"\x12_realtime_priority\"\xcb\x01\n" +
 	"\tQueueSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\rR\bcapacity\x125\n" +
 	"\x06schema\x18\x03 \x01(\v2\x18.flowpipe.v1.QueueSchemaH\x00R\x06schema\x88\x01\x01\x12/\n" +
 	"\x04type\x18\x04 \x01(\x0e2\x16.flowpipe.v1.QueueTypeH\x01R\x04type\x88\x01\x01B\t\n" +
 	"\a_schemaB\a\n" +
-	"\x05_type\"\xc9\x01\n" +
+	"\x05_typeJ\x04\b\x05\x10\x06R\fdurable_path\"\xc9\x01\n" +
 	"\vQueueSchema\x129\n" +
 	"\x06format\x18\x01 \x01(\x0e2!.flowpipe.v1.InMemorySchemaFormatR\x06format\x12\x1b\n" +
 	"\tschema_id\x18\x02 \x01(\tR\bschemaId\x12\x1d\n" +
@@ -1670,10 +1685,10 @@ const file_flowpipe_v1_flow_proto_rawDesc = "" +
 	"\x1bEXTERNAL_SCHEMA_FORMAT_JSON\x10\x02\x12#\n" +
 	"\x1fEXTERNAL_SCHEMA_FORMAT_PROTOBUF\x10\x03\x12&\n" +
 	"\"EXTERNAL_SCHEMA_FORMAT_FLATBUFFERS\x10\x04\x12\"\n" +
-	"\x1eEXTERNAL_SCHEMA_FORMAT_PARQUET\x10\x05*A\n" +
+	"\x1eEXTERNAL_SCHEMA_FORMAT_PARQUET\x10\x05*[\n" +
 	"\tQueueType\x12\x1a\n" +
 	"\x16QUEUE_TYPE_UNSPECIFIED\x10\x00\x12\x18\n" +
-	"\x14QUEUE_TYPE_IN_MEMORY\x10\x01*\xba\x01\n" +
+	"\x14QUEUE_TYPE_IN_MEMORY\x10\x01\"\x04\b\x02\x10\x02*\x12QUEUE_TYPE_DURABLE*\xba\x01\n" +
 	"\tFlowState\x12\x1a\n" +
 	"\x16FLOW_STATE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12FLOW_STATE_PENDING\x10\x01\x12\x18\n" +

@@ -37,6 +37,23 @@
             }
           }
         },
+        "parameters": [
+          {
+            "name": "pageSize",
+            "description": "Maximum flows to return; 0 means the server default (100, max 1000).",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int64"
+          },
+          {
+            "name": "pageToken",
+            "description": "next_page_token from a previous response; empty for the first page.",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
         "tags": [
           "FlowService"
         ]
@@ -164,6 +181,14 @@
             "schema": {
               "$ref": "#/definitions/v1FlowSpec"
             }
+          },
+          {
+            "name": "expectedVersion",
+            "description": "Optimistic concurrency: when set, the update only succeeds if this is\nstill the flow's active version (otherwise ABORTED / HTTP 409).",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "uint64"
           }
         ],
         "tags": [
@@ -218,6 +243,37 @@
             "description": "A successful response.",
             "schema": {
               "$ref": "#/definitions/v1FlowStatus"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "FlowService"
+        ]
+      }
+    },
+    "/v1/flows/{name}/versions": {
+      "get": {
+        "summary": "List the stored versions of a flow, newest first (rollback targets).",
+        "operationId": "FlowService_ListFlowVersions",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListFlowVersionsResponse"
             }
           },
           "default": {
@@ -328,6 +384,21 @@
             "name": "schemaId",
             "in": "path",
             "required": true,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "description": "Maximum versions to return; 0 means the server default (100, max 1000).",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int64"
+          },
+          {
+            "name": "pageToken",
+            "description": "next_page_token from a previous response; empty for the first page.",
+            "in": "query",
+            "required": false,
             "type": "string"
           }
         ],
@@ -757,6 +828,19 @@
         }
       }
     },
+    "v1FlowVersionSummary": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "True for the version the flow currently runs."
+        }
+      }
+    },
     "v1ImagePullPolicy": {
       "type": "string",
       "enum": [
@@ -885,9 +969,27 @@
         "resources": {
           "$ref": "#/definitions/v1Resources",
           "description": "Aggregate resource intent."
+        },
+        "replicas": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Number of runtime pods for Deployment-based streaming flows (default 1).\nEach replica is an independent copy of the whole flow: queues are\nin-process, so replicas only make sense when every replica's sources\nread disjoint data (e.g. a partitioned consumer group). Ignored for\nDaemonSet, Job and CronJob workloads."
         }
       },
       "description": "Kubernetes runtime settings for flow workloads."
+    },
+    "v1ListFlowVersionsResponse": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1FlowVersionSummary"
+          },
+          "description": "Newest first."
+        }
+      }
     },
     "v1ListFlowsResponse": {
       "type": "object",
@@ -898,6 +1000,10 @@
             "type": "object",
             "$ref": "#/definitions/v1FlowSummary"
           }
+        },
+        "nextPageToken": {
+          "type": "string",
+          "description": "Token for the next page; empty when there are no more flows."
         }
       }
     },
@@ -910,6 +1016,10 @@
             "type": "object",
             "$ref": "#/definitions/v1SchemaDefinition"
           }
+        },
+        "nextPageToken": {
+          "type": "string",
+          "description": "Token for the next page; empty when there are no more versions."
         }
       }
     },

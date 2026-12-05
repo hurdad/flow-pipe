@@ -20,13 +20,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	FlowService_CreateFlow_FullMethodName    = "/flowpipe.v1.FlowService/CreateFlow"
-	FlowService_UpdateFlow_FullMethodName    = "/flowpipe.v1.FlowService/UpdateFlow"
-	FlowService_DeleteFlow_FullMethodName    = "/flowpipe.v1.FlowService/DeleteFlow"
-	FlowService_GetFlow_FullMethodName       = "/flowpipe.v1.FlowService/GetFlow"
-	FlowService_ListFlows_FullMethodName     = "/flowpipe.v1.FlowService/ListFlows"
-	FlowService_GetFlowStatus_FullMethodName = "/flowpipe.v1.FlowService/GetFlowStatus"
-	FlowService_RollbackFlow_FullMethodName  = "/flowpipe.v1.FlowService/RollbackFlow"
+	FlowService_CreateFlow_FullMethodName       = "/flowpipe.v1.FlowService/CreateFlow"
+	FlowService_UpdateFlow_FullMethodName       = "/flowpipe.v1.FlowService/UpdateFlow"
+	FlowService_DeleteFlow_FullMethodName       = "/flowpipe.v1.FlowService/DeleteFlow"
+	FlowService_GetFlow_FullMethodName          = "/flowpipe.v1.FlowService/GetFlow"
+	FlowService_ListFlows_FullMethodName        = "/flowpipe.v1.FlowService/ListFlows"
+	FlowService_GetFlowStatus_FullMethodName    = "/flowpipe.v1.FlowService/GetFlowStatus"
+	FlowService_RollbackFlow_FullMethodName     = "/flowpipe.v1.FlowService/RollbackFlow"
+	FlowService_ListFlowVersions_FullMethodName = "/flowpipe.v1.FlowService/ListFlowVersions"
 )
 
 // FlowServiceClient is the client API for FlowService service.
@@ -47,6 +48,8 @@ type FlowServiceClient interface {
 	GetFlowStatus(ctx context.Context, in *GetFlowStatusRequest, opts ...grpc.CallOption) (*FlowStatus, error)
 	// Roll back to a previous immutable version.
 	RollbackFlow(ctx context.Context, in *RollbackFlowRequest, opts ...grpc.CallOption) (*Flow, error)
+	// List the stored versions of a flow, newest first (rollback targets).
+	ListFlowVersions(ctx context.Context, in *ListFlowVersionsRequest, opts ...grpc.CallOption) (*ListFlowVersionsResponse, error)
 }
 
 type flowServiceClient struct {
@@ -127,6 +130,16 @@ func (c *flowServiceClient) RollbackFlow(ctx context.Context, in *RollbackFlowRe
 	return out, nil
 }
 
+func (c *flowServiceClient) ListFlowVersions(ctx context.Context, in *ListFlowVersionsRequest, opts ...grpc.CallOption) (*ListFlowVersionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListFlowVersionsResponse)
+	err := c.cc.Invoke(ctx, FlowService_ListFlowVersions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // FlowServiceServer is the server API for FlowService service.
 // All implementations must embed UnimplementedFlowServiceServer
 // for forward compatibility.
@@ -145,6 +158,8 @@ type FlowServiceServer interface {
 	GetFlowStatus(context.Context, *GetFlowStatusRequest) (*FlowStatus, error)
 	// Roll back to a previous immutable version.
 	RollbackFlow(context.Context, *RollbackFlowRequest) (*Flow, error)
+	// List the stored versions of a flow, newest first (rollback targets).
+	ListFlowVersions(context.Context, *ListFlowVersionsRequest) (*ListFlowVersionsResponse, error)
 	mustEmbedUnimplementedFlowServiceServer()
 }
 
@@ -175,6 +190,9 @@ func (UnimplementedFlowServiceServer) GetFlowStatus(context.Context, *GetFlowSta
 }
 func (UnimplementedFlowServiceServer) RollbackFlow(context.Context, *RollbackFlowRequest) (*Flow, error) {
 	return nil, status.Error(codes.Unimplemented, "method RollbackFlow not implemented")
+}
+func (UnimplementedFlowServiceServer) ListFlowVersions(context.Context, *ListFlowVersionsRequest) (*ListFlowVersionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListFlowVersions not implemented")
 }
 func (UnimplementedFlowServiceServer) mustEmbedUnimplementedFlowServiceServer() {}
 func (UnimplementedFlowServiceServer) testEmbeddedByValue()                     {}
@@ -323,6 +341,24 @@ func _FlowService_RollbackFlow_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _FlowService_ListFlowVersions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListFlowVersionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServiceServer).ListFlowVersions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FlowService_ListFlowVersions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServiceServer).ListFlowVersions(ctx, req.(*ListFlowVersionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // FlowService_ServiceDesc is the grpc.ServiceDesc for FlowService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -357,6 +393,10 @@ var FlowService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RollbackFlow",
 			Handler:    _FlowService_RollbackFlow_Handler,
+		},
+		{
+			MethodName: "ListFlowVersions",
+			Handler:    _FlowService_ListFlowVersions_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

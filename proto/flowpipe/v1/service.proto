@@ -69,6 +69,13 @@ service FlowService {
       post: "/v1/flows/{name}/rollback/{version}"
     };
   }
+
+  // List the stored versions of a flow, newest first (rollback targets).
+  rpc ListFlowVersions(ListFlowVersionsRequest) returns (ListFlowVersionsResponse) {
+    option (google.api.http) = {
+      get: "/v1/flows/{name}/versions"
+    };
+  }
 }
 
 // ============================================================
@@ -118,6 +125,10 @@ message CreateFlowRequest {
 message UpdateFlowRequest {
   string name = 1;
   FlowSpec spec = 2;
+
+  // Optimistic concurrency: when set, the update only succeeds if this is
+  // still the flow's active version (otherwise ABORTED / HTTP 409).
+  optional uint64 expected_version = 3;
 }
 
 message DeleteFlowRequest {
@@ -128,7 +139,13 @@ message GetFlowRequest {
   string name = 1;
 }
 
-message ListFlowsRequest {}
+message ListFlowsRequest {
+  // Maximum flows to return; 0 means the server default (100, max 1000).
+  uint32 page_size = 1;
+
+  // next_page_token from a previous response; empty for the first page.
+  string page_token = 2;
+}
 
 message FlowSummary {
   string name = 1;
@@ -137,6 +154,25 @@ message FlowSummary {
 
 message ListFlowsResponse {
   repeated FlowSummary flows = 1;
+
+  // Token for the next page; empty when there are no more flows.
+  string next_page_token = 2;
+}
+
+message ListFlowVersionsRequest {
+  string name = 1;
+}
+
+message FlowVersionSummary {
+  uint64 version = 1;
+
+  // True for the version the flow currently runs.
+  bool active = 2;
+}
+
+message ListFlowVersionsResponse {
+  // Newest first.
+  repeated FlowVersionSummary versions = 1;
 }
 
 message GetFlowStatusRequest {
@@ -173,10 +209,19 @@ message GetSchemaRequest {
 
 message ListSchemaVersionsRequest {
   string schema_id = 1;
+
+  // Maximum versions to return; 0 means the server default (100, max 1000).
+  uint32 page_size = 2;
+
+  // next_page_token from a previous response; empty for the first page.
+  string page_token = 3;
 }
 
 message ListSchemaVersionsResponse {
   repeated SchemaDefinition schemas = 1;
+
+  // Token for the next page; empty when there are no more versions.
+  string next_page_token = 2;
 }
 
 message DeleteSchemaRequest {
