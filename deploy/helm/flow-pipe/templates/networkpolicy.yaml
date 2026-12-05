@@ -1,0 +1,74 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.etcd.enabled }}
+# etcd has no auth/TLS: only the api and controller may reach its client port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flow-pipe-etcd
+  namespace: {{ include "flowpipe.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app: flow-pipe-etcd
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - flow-pipe-api
+                  - flow-pipe-controller
+      ports:
+        - protocol: TCP
+          port: {{ .Values.etcd.port }}
+    {{- if .Values.etcd.ha.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: flow-pipe-etcd
+      ports:
+        - protocol: TCP
+          port: 2380
+        - protocol: TCP
+          port: {{ .Values.etcd.port }}
+    {{- end }}
+    {{- with .Values.networkPolicy.etcd.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- if and .Values.api.enabled .Values.networkPolicy.api.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: flow-pipe-api
+  namespace: {{ include "flowpipe.namespace" . }}
+spec:
+  podSelector:
+    matchLabels:
+      app: flow-pipe-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Same-namespace clients (port-forward bypasses NetworkPolicy).
+        - podSelector: {}
+        {{- if .Values.networkPolicy.api.ingressControllerNamespace }}
+        # The ingress controller proxying api.ingress.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.api.ingressControllerNamespace | quote }}
+        {{- end }}
+        {{- with .Values.networkPolicy.api.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.httpPort }}
+        - protocol: TCP
+          port: {{ .Values.api.grpcPort }}
+{{- end }}
+{{- end }}

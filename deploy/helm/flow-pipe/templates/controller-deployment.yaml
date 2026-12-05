@@ -14,10 +14,14 @@ spec:
         app: flow-pipe-controller
     spec:
       serviceAccountName: flow-pipe-controller
+      securityContext:
+        {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       containers:
         - name: flow-controller
-          image: {{ .Values.controller.image }}
-          imagePullPolicy: {{ .Values.controller.imagePullPolicy | default "IfNotPresent" }}
+          image: {{ include "flowpipe.image" (dict "image" .Values.controller.image "root" $) }}
+          imagePullPolicy: {{ include "flowpipe.imagePullPolicy" (dict "image" .Values.controller.image "legacy" .Values.controller.imagePullPolicy "root" $) }}
+          securityContext:
+            {{- toYaml .Values.controller.securityContext | nindent 12 }}
           env:
             - name: FLOW_OBSERVABILITY_ENABLED
               value: {{ .Values.observability.enabled | quote }}
@@ -38,5 +42,32 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Namespace flow workloads are created in (runtime.namespace).
+            - name: FLOW_PIPE_RUNTIME_NAMESPACE
+              value: {{ include "flowpipe.runtimeNamespace" . | quote }}
+            - name: FLOW_CONTROLLER_RESYNC_INTERVAL
+              value: {{ .Values.controller.resyncInterval | quote }}
+            - name: FLOW_CONTROLLER_RECONCILE_TIMEOUT
+              value: {{ .Values.controller.reconcileTimeout | quote }}
+            {{- with .Values.controller.runtimePolicy }}
+            - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PREFIXES
+              value: {{ .allowedImagePrefixes | default "" | quote }}
+            - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_SERVICE_ACCOUNTS
+              value: {{ .allowedServiceAccounts | default "" | quote }}
+            - name: FLOW_CONTROLLER_RUNTIME_DEFAULT_SERVICE_ACCOUNT
+              value: {{ .defaultServiceAccount | default "" | quote }}
+            - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_IMAGE_PULL_SECRETS
+              value: {{ .allowedImagePullSecrets | default "" | quote }}
+            - name: FLOW_CONTROLLER_RUNTIME_ALLOWED_RUNTIME_CLASSES
+              value: {{ .allowedRuntimeClasses | default "" | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+          volumeMounts:
+            # readOnlyRootFilesystem: give the process a writable /tmp.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

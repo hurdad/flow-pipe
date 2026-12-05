@@ -1,3 +1,29 @@
+{{- define "flowpipe.etcdVolumePermissions" -}}
+{{- if .Values.etcd.volumePermissions.enabled -}}
+initContainers:
+  - name: volume-permissions
+    image: {{ .Values.etcd.volumePermissions.image }}
+    imagePullPolicy: IfNotPresent
+    command:
+      - sh
+      - -c
+      - chown -R {{ .Values.etcd.podSecurityContext.runAsUser }}:{{ .Values.etcd.podSecurityContext.runAsGroup }} /var/lib/etcd && chmod 0700 /var/lib/etcd
+    securityContext:
+      runAsNonRoot: false
+      runAsUser: 0
+      runAsGroup: 0
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+        add: ["CHOWN", "FOWNER"]
+    resources:
+      {{- toYaml .Values.etcd.volumePermissions.resources | nindent 6 }}
+    volumeMounts:
+      - name: data
+        mountPath: /var/lib/etcd
+{{- end -}}
+{{- end -}}
 {{- if .Values.etcd.enabled }}
 
 {{- if .Values.etcd.ha.enabled }}
@@ -44,9 +70,17 @@ spec:
       labels:
         app: flow-pipe-etcd
     spec:
+      securityContext:
+        {{- toYaml .Values.etcd.podSecurityContext | nindent 8 }}
+      {{- include "flowpipe.etcdVolumePermissions" . | nindent 6 }}
       containers:
         - name: etcd
           image: {{ .Values.etcd.image }}
+          imagePullPolicy: {{ .Values.etcd.imagePullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml .Values.etcd.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.etcd.resources | nindent 12 }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -97,7 +131,7 @@ metadata:
     app: flow-pipe-etcd
     flowpipe.etcd.service: client
 spec:
-  type: {{ .Values.etcd.service.type | default "ClusterIP" }}
+  type: ClusterIP
   selector:
     app: flow-pipe-etcd
   ports:
@@ -135,6 +169,12 @@ metadata:
   namespace: {{ include "flowpipe.namespace" . }}
 spec:
   replicas: {{ .Values.etcd.replicas }}
+  # RWO volume + etcd's data-dir lock: the old pod must stop before the new
+  # one starts. rollingUpdate: null clears the field left from the default
+  # RollingUpdate strategy on upgrade.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: flow-pipe-etcd
@@ -143,9 +183,17 @@ spec:
       labels:
         app: flow-pipe-etcd
     spec:
+      securityContext:
+        {{- toYaml .Values.etcd.podSecurityContext | nindent 8 }}
+      {{- include "flowpipe.etcdVolumePermissions" . | nindent 6 }}
       containers:
         - name: etcd
           image: {{ .Values.etcd.image }}
+          imagePullPolicy: {{ .Values.etcd.imagePullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml .Values.etcd.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.etcd.resources | nindent 12 }}
           command:
             - etcd
             - --data-dir=/var/lib/etcd
@@ -164,7 +212,7 @@ spec:
 
 ---
 # -------------------------------
-# Etcd Service (k3s ServiceLB)
+# Etcd Client Service (ClusterIP only: etcd has no auth)
 # -------------------------------
 apiVersion: v1
 kind: Service
@@ -175,7 +223,7 @@ metadata:
     app: flow-pipe-etcd
     flowpipe.etcd.service: client
 spec:
-  type: {{ .Values.etcd.service.type | default "ClusterIP" }}
+  type: ClusterIP
   selector:
     app: flow-pipe-etcd
   ports:

@@ -31,8 +31,13 @@ runs:
 
     - name: Install build dependencies
       shell: bash
+      # Passed through the environment, not interpolated into the script,
+      # so the input cannot inject shell code.
+      env:
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
       run: |
         set -euo pipefail
+        # EXTRA_PACKAGES is deliberately unquoted below: word-split into packages.
 
         # opentelemetry-cpp-dev lives in universe, which the base image
         # does not enable.
@@ -45,4 +50,4 @@ runs:
           libyaml-cpp-dev libspdlog-dev libjemalloc-dev libgtest-dev \
           libcurl4-openssl-dev curl gnupg \
           opentelemetry-cpp-dev \
-          ${{ inputs.extra-packages }}
+          ${EXTRA_PACKAGES}

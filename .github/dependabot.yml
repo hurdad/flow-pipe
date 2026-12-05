@@ -1,0 +1,36 @@
+version: 2
+
+updates:
+  # GitHub Actions are pinned by commit SHA (with a "# vX.Y.Z" comment);
+  # Dependabot bumps the SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # Go modules: the root module plus the api, controller and cli modules
+  # (which replace ../ onto the root).
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /api
+      - /controller
+      - /cli
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
+
+  # Dockerfile base images are pinned by tag+digest.
+  - package-ecosystem: docker
+    directories:
+      - /api
+      - /controller
+      - /cli
+      - /runtime/docker
+    schedule:
+      interval: weekly

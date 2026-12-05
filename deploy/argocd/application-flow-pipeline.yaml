@@ -13,15 +13,55 @@ spec:
     helm:
       releaseName: flow-pipe
       values: |
+        controller:
+          image:
+            # Track the main-branch build (pullPolicy resolves to Always).
+            # Drop to use the chart's appVersion once release images exist.
+            tag: main
+
+        etcd:
+          # etcd now runs as uid 65532. Its existing data on the k3s
+          # local-path volume was written by root, and kubelet does not apply
+          # fsGroup to local-path volumes, so chown it on start. Safe to keep;
+          # set false once the volume is owned by 65532.
+          volumePermissions:
+            enabled: true
+
         api:
           enabled: true
           replicas: 1
+          image:
+            tag: main
+
+          # --- API key auth (recommended) ---------------------------------
+          # Left disabled: enabling it before the Secret exists leaves the
+          # API pod in CreateContainerConfigError, and every client then
+          # needs the key. To enable:
+          #   1. kubectl -n flow-pipe create secret generic flow-pipe-api-auth \
+          #        --from-literal=api-key="$(openssl rand -hex 32)"
+          #   2. uncomment:
+          # auth:
+          #   enabled: true
+          #   existingSecret: flow-pipe-api-auth
+          #   secretKey: api-key
+          # Never put the key itself in these values.
+
           ingress:
             enabled: true
             className: traefik
             host: flow-pipe.k3s.lan
+            # --- Ingress TLS (recommended) --------------------------------
+            # Left disabled: with TLS on, Traefik serves this host over HTTPS
+            # only (existing http:// clients break) and falls back to its
+            # self-signed default cert while the Secret is missing. To enable,
+            # create a kubernetes.io/tls Secret in flow-pipe (or let
+            # cert-manager issue one), e.g.
+            #   kubectl -n flow-pipe create secret tls flow-pipe-k3s-lan-tls \
+            #     --cert=tls.crt --key=tls.key
+            # then set enabled: true and secretName below.
             tls:
               enabled: false
+              secretName: flow-pipe-k3s-lan-tls
 
   destination:
     server: https://kubernetes.default.svc

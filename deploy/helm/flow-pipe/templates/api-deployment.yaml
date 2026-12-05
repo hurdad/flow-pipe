@@ -14,10 +14,18 @@ spec:
       labels:
         app: flow-pipe-api
     spec:
+      serviceAccountName: {{ include "flowpipe.apiServiceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.api.serviceAccount.automountServiceAccountToken }}
+      securityContext:
+        {{- toYaml .Values.api.podSecurityContext | nindent 8 }}
       containers:
         - name: flow-api
-          image: {{ .Values.api.image }}
-          imagePullPolicy: {{ .Values.api.imagePullPolicy | default "IfNotPresent" }}
+          image: {{ include "flowpipe.image" (dict "image" .Values.api.image "root" $) }}
+          imagePullPolicy: {{ include "flowpipe.imagePullPolicy" (dict "image" .Values.api.image "legacy" .Values.api.imagePullPolicy "root" $) }}
+          securityContext:
+            {{- toYaml .Values.api.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
           ports:
             - name: grpc
               containerPort: {{ .Values.api.grpcPort }}
@@ -42,7 +50,7 @@ spec:
             - name: FLOW_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.api.auth.secretName | quote }}
+                  name: {{ include "flowpipe.apiAuthSecretName" . | quote }}
                   key: {{ .Values.api.auth.secretKey | quote }}
             {{- end }}
 
@@ -85,14 +93,20 @@ spec:
             # -------------------------------------------------
             - name: ETCD_ENDPOINTS
               value: {{ join "," .Values.etcd.endpoints | quote }}
-          {{- if .Values.api.tls.enabled }}
           volumeMounts:
+            # readOnlyRootFilesystem: give the process a writable /tmp.
+            - name: tmp
+              mountPath: /tmp
+          {{- if .Values.api.tls.enabled }}
             - name: api-tls
               mountPath: {{ .Values.api.tls.mountPath | quote }}
               readOnly: true
           {{- end }}
-      {{- if .Values.api.tls.enabled }}
       volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+      {{- if .Values.api.tls.enabled }}
         - name: api-tls
           secret:
             secretName: {{ .Values.api.tls.secretName | quote }}

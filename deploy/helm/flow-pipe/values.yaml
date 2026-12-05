@@ -30,7 +30,7 @@ alerting:
 # --------------------------------------------------
 etcd:
   enabled: true
-  image: quay.io/coreos/etcd:v3.5.15
+  image: quay.io/coreos/etcd:v3.5.15@sha256:0934690612905554eb61ddefb9faaaecb47c2f6931dbb453e694358092ee8990
   imagePullPolicy: IfNotPresent
   replicas: 1
   port: 2379
@@ -41,25 +41,91 @@ etcd:
     interval: 30s
     scrapeTimeout: 10s
     labels: {}
-  service:
-    # Options: ClusterIP (default), LoadBalancer
-    type: ClusterIP
+  # The client Service is always ClusterIP: etcd has no auth/TLS here, so it
+  # must not be exposed outside the cluster.
   storage:
     size: 5Gi
     storageClassName: ""
   # Computed into ETCD_ENDPOINTS
   endpoints:
     - http://flow-pipe-etcd:2379
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  # The upstream etcd image runs as root by default; it only needs to write
+  # its data dir, so run it as 65532 and let fsGroup make the volume writable.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  # One-shot root init container that chowns an existing data dir to
+  # 65532. Needed when upgrading a release whose etcd ran as root, on volume
+  # types where kubelet does not apply fsGroup (hostPath, k3s local-path).
+  # It runs as root (CHOWN/FOWNER only), so it is incompatible with a
+  # namespace enforcing Pod Security "restricted"; disable it once migrated.
+  volumePermissions:
+    enabled: false
+    image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
 
 # --------------------------------------------------
 # Controller
 # --------------------------------------------------
 controller:
-  image: ghcr.io/hurdad/flow-pipe-controller:main
-  imagePullPolicy: IfNotPresent
+  image:
+    repository: ghcr.io/hurdad/flow-pipe-controller
+    # Defaults to .Chart.AppVersion (images are tagged X.Y.Z on release).
+    # Set to "main" to track the main branch build.
+    tag: ""
+    # Optional sha256 digest; when set the image is pulled by digest.
+    digest: ""
+    # Empty = Always for mutable branch tags (main, master, develop, latest),
+    # IfNotPresent otherwise.
+    pullPolicy: ""
   replicas: 1
   workerCount: 1
   serviceName: flow-controller
+  # Periodic full resync of flows (FLOW_CONTROLLER_RESYNC_INTERVAL).
+  resyncInterval: 10m
+  # Per-flow reconcile timeout (FLOW_CONTROLLER_RECONCILE_TIMEOUT).
+  reconcileTimeout: 60s
+  # What flow specs may ask for in their runtime pods. Comma-separated
+  # lists; "*" = any; "" = feature disabled (see each entry).
+  runtimePolicy:
+    # Image prefixes flow specs may use (plain string prefix, keep the
+    # trailing "/"). Default: the published runtime images
+    # (runtime-images.yaml pushes ghcr.io/hurdad/flow-pipe-runtime).
+    # Add your registry when you build images from the dev/base targets;
+    # "" allows any image.
+    allowedImagePrefixes: "ghcr.io/hurdad/"
+    # ServiceAccounts a spec's serviceAccountName may select; "" = the
+    # field is ignored and defaultServiceAccount is used.
+    allowedServiceAccounts: ""
+    # ServiceAccount for runtime pods; "" = the namespace's default SA.
+    defaultServiceAccount: ""
+    # imagePullSecrets a spec may reference; "" = none.
+    allowedImagePullSecrets: ""
+    # runtimeClassNames a spec may request; "" = none.
+    allowedRuntimeClasses: ""
   logLevel: info
   resources:
     requests:
@@ -68,22 +134,70 @@ controller:
     limits:
       cpu: 500m
       memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # --------------------------------------------------
 # API
 # --------------------------------------------------
 api:
   enabled: true
-  image: ghcr.io/hurdad/flow-pipe-api:main
-  imagePullPolicy: IfNotPresent
+  image:
+    repository: ghcr.io/hurdad/flow-pipe-api
+    # Defaults to .Chart.AppVersion; see controller.image.
+    tag: ""
+    digest: ""
+    pullPolicy: ""
   replicas: 1
   serviceName: flow-api
   logLevel: info
+  # The API never talks to the Kubernetes API, so it gets its own
+  # ServiceAccount with no token mounted.
+  serviceAccount:
+    create: true
+    # Defaults to flow-pipe-api.
+    name: ""
+    automountServiceAccountToken: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   auth:
     enabled: false
-    # When true, create a Secret containing the API key.
+    # Name of a Secret you created yourself holding the API key under
+    # secretKey. Takes precedence over secretName/createSecret, e.g.
+    #   kubectl -n flow-pipe create secret generic flow-pipe-api-auth \
+    #     --from-literal=api-key="$(openssl rand -hex 32)"
+    existingSecret: ""
+    # When true (and existingSecret is empty), the chart creates a Secret
+    # named secretName from apiKey. Avoid in GitOps: the key lands in values.
     createSecret: false
-    # Secret name to reference for FLOW_API_KEY.
+    # Secret name to reference for FLOW_API_KEY when existingSecret is empty.
     secretName: flow-pipe-api-auth
     # Secret key holding the API key string.
     secretKey: api-key
@@ -129,10 +243,49 @@ api:
     path: "/"
     tls:
       enabled: false
+      # kubernetes.io/tls Secret (in the release namespace) for the host,
+      # created by you or by cert-manager.
       secretName: ""
+
+# --------------------------------------------------
+# NetworkPolicy
+# --------------------------------------------------
+networkPolicy:
+  enabled: true
+  etcd:
+    # etcd (2379) accepts connections only from the api and controller pods
+    # (plus 2380 between etcd peers in HA mode). Extra NetworkPolicy ingress
+    # rules, e.g. to let Prometheus scrape etcd when etcd.monitor.enabled:
+    #   - from:
+    #       - namespaceSelector:
+    #           matchLabels:
+    #             kubernetes.io/metadata.name: monitoring
+    #     ports:
+    #       - port: 2379
+    extraIngress: []
+  api:
+    # When true, API pods accept traffic only from pods in the release
+    # namespace, from the ingress controller namespace below, and from
+    # extraFrom peers. Off by default: CLI clients may run anywhere.
+    enabled: false
+    # Namespace of the ingress controller (k3s Traefik: kube-system).
+    ingressControllerNamespace: kube-system
+    # Additional NetworkPolicyPeer entries allowed to reach the API ports.
+    extraFrom: []
 
 # --------------------------------------------------
 # Runtime
 # --------------------------------------------------
 runtime:
   serviceName: flow-runtime
+  # Namespace the controller creates flow Deployments/Jobs/... in. Empty =
+  # the control-plane namespace. When different, the chart renders a
+  # Role/RoleBinding there for the controller ServiceAccount.
+  namespace: ""
+  # Create runtime.namespace (only when it differs from the control-plane
+  # namespace) and label it for Pod Security Admission.
+  createNamespace: false
+  # Pod Security Standard enforced on a chart-created runtime namespace.
+  # "restricted" requires flow pods to run non-root with a restricted
+  # securityContext; use "baseline" if your runtime images cannot.
+  podSecurityStandard: restricted

@@ -7,7 +7,8 @@ cmake-build*/
 CMakeFiles/
 CMakeCache.txt
 CTestTestfile.cmake
-Makefile
+# CMake-generated Makefiles live under the build dirs above (build/,
+# cmake-build*/). No blanket "Makefile" rule: the root Makefile is tracked.
 compile_commands.json
 *.cmake
 # ...but not the project's own CMake scripts
@@ -71,3 +72,6 @@ Thumbs.db
 # =====================================================
 
 *.log
+
+# Local k3s test cluster credentials written by tools/k3s-compose.yaml
+.k3s-kubeconfig/

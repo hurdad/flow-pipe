@@ -10,7 +10,8 @@
 # ============================================================
 # Stage 1: Build + install flow-pipe runtime & stages
 # ============================================================
-FROM ubuntu:26.04 AS builder
+# Base images are pinned by tag+digest; Dependabot proposes digest bumps.
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG FLOWPIPE_ENABLE_OTEL=ON
@@ -49,12 +50,18 @@ COPY . .
 # --build-arg CMAKE_BUILD_PARALLEL_LEVEL=2 on memory-constrained machines.
 ARG CMAKE_BUILD_PARALLEL_LEVEL
 
+# Tests are skipped by default: CI (ci.yml, runtime-images.yaml) builds and
+# runs them outside the image. Pass --build-arg RUN_TESTS=true to build and
+# run the test suite inside the image build as well.
+ARG RUN_TESTS=false
+
 # ------------------------------------------------------------
 # Configure
 # ------------------------------------------------------------
-RUN cmake -S . -B build -G Ninja \
+RUN if [ "$RUN_TESTS" = "true" ]; then BUILD_TESTING=ON; else BUILD_TESTING=OFF; fi && \
+    cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DBUILD_TESTING=ON \
+      -DBUILD_TESTING=${BUILD_TESTING} \
       -DFLOWPIPE_ENABLE_OTEL=${FLOWPIPE_ENABLE_OTEL} \
       -DCMAKE_INSTALL_PREFIX=/opt/flow-pipe
 
@@ -64,9 +71,9 @@ RUN cmake -S . -B build -G Ninja \
 RUN cmake --build build
 
 # ------------------------------------------------------------
-# Run tests
+# Run tests (only when RUN_TESTS=true)
 # ------------------------------------------------------------
-RUN ctest --test-dir build --output-on-failure
+RUN if [ "$RUN_TESTS" = "true" ]; then ctest --test-dir build --output-on-failure; fi
 
 # ------------------------------------------------------------
 # Install runtime, shared libs, headers, plugins
@@ -76,7 +83,7 @@ RUN cmake --install build
 # ============================================================
 # Stage 2: Minimal runtime image
 # ============================================================
-FROM ubuntu:26.04 AS runtime
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -124,19 +131,37 @@ RUN test -f /opt/flow-pipe/lib/libflowpipe_runtime.so
 RUN ls /opt/flow-pipe/plugins/libstage_*.so
 
 # ------------------------------------------------------------
+# Unprivileged user (uid/gid 65532, the distroless "nonroot" ids
+# the Helm chart and the controller's pod securityContext expect).
+# /opt/flow-pipe stays root-owned and world-readable: the runtime only
+# reads its binaries and plugins, never writes them.
+# ------------------------------------------------------------
+RUN groupadd --system --gid 65532 flowpipe \
+    && useradd --system --uid 65532 --gid 65532 --no-create-home \
+         --home-dir /nonexistent --shell /usr/sbin/nologin flowpipe \
+    && chmod -R a+rX /opt/flow-pipe \
+    && su -s /bin/sh flowpipe -c 'test -r /opt/flow-pipe/plugins && ls /opt/flow-pipe/plugins/libstage_*.so >/dev/null'
+
+USER 65532:65532
+
+# ------------------------------------------------------------
 # Entrypoint
 # ------------------------------------------------------------
 ENTRYPOINT ["/opt/flow-pipe/bin/flow_runtime"]
 
 # ============================================================
 # Stage 3: Base image
+#
+# Inherits USER 65532 from runtime. Downstream images that install
+# packages should switch to `USER root` for that step and back to
+# `USER 65532:65532` afterwards.
 # ============================================================
 FROM runtime AS base
 
 # ============================================================
 # Stage 4: SDK / Dev image
 # ============================================================
-FROM ubuntu:26.04 AS dev
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS dev
 
 ENV DEBIAN_FRONTEND=noninteractive
 

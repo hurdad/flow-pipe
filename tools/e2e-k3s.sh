@@ -222,8 +222,11 @@ info "Installing Helm chart"
 helm upgrade --install flow-pipe "${REPO_ROOT}/deploy/helm/flow-pipe" \
   --namespace "${NAMESPACE}" \
   --create-namespace \
-  --set controller.image="${IMAGE_NAMESPACE}/flow-pipe-controller:${IMAGE_TAG}" \
-  --set api.image="${IMAGE_NAMESPACE}/flow-pipe-api:${IMAGE_TAG}" \
+  --set controller.image.repository="${IMAGE_NAMESPACE}/flow-pipe-controller" \
+  --set-string controller.image.tag="${IMAGE_TAG}" \
+  --set api.image.repository="${IMAGE_NAMESPACE}/flow-pipe-api" \
+  --set-string api.image.tag="${IMAGE_TAG}" \
+  --set-string controller.runtimePolicy.allowedImagePrefixes="${IMAGE_NAMESPACE}/" \
   --set observability.enabled="${OBSERVABILITY_ENABLED}" \
   --set api.auth.enabled=true \
   --set api.auth.createSecret=true \

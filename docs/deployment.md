@@ -123,9 +123,11 @@ kubernetes_options:
 
 ### Etcd service exposure
 
-When deploying with the Helm chart (`deploy/helm/flow-pipe`), the etcd service type can
-be configured through `etcd.service.type`. The default is `ClusterIP`, but it can be
-switched to `LoadBalancer` for environments such as k3s with ServiceLB.
+The Helm chart (`deploy/helm/flow-pipe`) runs etcd without authentication or TLS,
+so its Service is always `ClusterIP` and, with `networkPolicy.enabled=true` (the
+default), only the API and controller pods may reach port 2379. Use
+`networkPolicy.etcd.extraIngress` to admit anything else (for example Prometheus
+when `etcd.monitor.enabled=true`).
 
 ## Resource management
 
