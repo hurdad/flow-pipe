@@ -9,6 +9,9 @@ description: >-
   Note curl alongside libcurl4-openssl-dev: the -dev package carries the
   library the OTLP HTTP exporter links against, not the binary.
   codecov-action shells out to the binary and refuses to run without it.
+  gnupg likewise: codecov-action verifies the uploader it downloads with
+  gpg, which ubuntu:26.04 does not ship (only gpgv), so both Codecov
+  uploads failed without it.
 
 inputs:
   extra-packages:
@@ -40,6 +43,6 @@ runs:
           build-essential cmake ninja-build pkg-config git ca-certificates python3 \
           protobuf-compiler protobuf-compiler-grpc libprotobuf-dev libgrpc++-dev \
           libyaml-cpp-dev libspdlog-dev libjemalloc-dev libgtest-dev \
-          libcurl4-openssl-dev curl \
+          libcurl4-openssl-dev curl gnupg \
           opentelemetry-cpp-dev \
           ${{ inputs.extra-packages }}
