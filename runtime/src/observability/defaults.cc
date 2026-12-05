@@ -22,6 +22,36 @@ static std::string GetEnvString(const char* key, const std::string& def) {
   return def;
 }
 
+std::string OtlpHttpSignalUrl(const std::string& base, const char* signal) {
+  std::string url = base;
+  while (!url.empty() && url.back() == '/') {
+    url.pop_back();
+  }
+  return url + "/v1/" + signal;
+}
+
+namespace {
+
+bool IsHttpUrl(const std::string& s) {
+  return s.starts_with("http://") || s.starts_with("https://");
+}
+
+// See GlobalDefaults::otlp_http_*_url for the precedence.
+std::string ResolveOtlpHttpUrl(const char* signal_env, const char* signal) {
+  if (const char* v = std::getenv(signal_env); v != nullptr && *v != '\0') {
+    return v;
+  }
+  if (const char* v = std::getenv("FLOWPIPE_OTEL_HTTP_ENDPOINT"); v != nullptr && *v != '\0') {
+    return OtlpHttpSignalUrl(v, signal);
+  }
+  if (const char* v = std::getenv("OTEL_EXPORTER_OTLP_ENDPOINT"); v != nullptr && IsHttpUrl(v)) {
+    return OtlpHttpSignalUrl(v, signal);
+  }
+  return OtlpHttpSignalUrl("http://localhost:4318", signal);
+}
+
+}  // namespace
+
 GlobalDefaults LoadFromEnv() {
   GlobalDefaults cfg;
 
@@ -45,6 +75,12 @@ GlobalDefaults LoadFromEnv() {
       GetEnvString("FLOWPIPE_OTEL_ENDPOINT",
                    GetEnvString("OTEL_EXPORTER_OTLP_GRPC_ENDPOINT",
                                 GetEnvString("OTEL_EXPORTER_OTLP_ENDPOINT", "localhost:4317"))));
+
+  // OTLP/HTTP URLs. The gRPC endpoint above is host:port (default
+  // localhost:4317), which the HTTP exporters cannot use.
+  cfg.otlp_http_traces_url = ResolveOtlpHttpUrl("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "traces");
+  cfg.otlp_http_logs_url = ResolveOtlpHttpUrl("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "logs");
+  cfg.otlp_http_metrics_url = ResolveOtlpHttpUrl("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "metrics");
 
   // OTLP gRPC SSL/TLS credentials selection
   cfg.otlp_use_ssl_credentials = false;

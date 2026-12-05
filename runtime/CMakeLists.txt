@@ -9,6 +9,8 @@ if(TARGET flowpipe_runtime)
     return()
 endif()
 
+include(GNUInstallDirs)
+
 # ------------------------------------------------------------
 # Dependencies
 # ------------------------------------------------------------
@@ -43,11 +45,19 @@ add_library(flowpipe_runtime SHARED
         src/observability/logging.cc
         src/observability/logging_runtime.cc
         src/observability/local_logging.cc
+        src/observability/jemalloc_stats.cc
 )
 
 # ------------------------------------------------------------
 # Runtime dependencies
 # ------------------------------------------------------------
+# flowpipe_proto is a static library holding the generated FlowSpec /
+# ObservabilityConfig code. It is linked into this shared library ONLY:
+# executables and tests get the symbols from libflowpipe_runtime.so. Linking
+# the archive into both would put two copies of the generated code (and two
+# descriptor registrations for flowpipe/v1/*.proto) into one process.
+# Its headers are part of the runtime's public API (runtime.h includes
+# flow.pb.h), so the include directory is propagated explicitly.
 target_link_libraries(flowpipe_runtime
         PUBLIC
         protobuf::libprotobuf
@@ -57,6 +67,10 @@ target_link_libraries(flowpipe_runtime
         dl
         ${JEMALLOC_LIB}
         spdlog::spdlog
+)
+target_include_directories(flowpipe_runtime
+        PUBLIC
+        $<BUILD_INTERFACE:$<TARGET_PROPERTY:flowpipe_proto,INTERFACE_INCLUDE_DIRECTORIES>>
 )
 
 # ------------------------------------------------------------
@@ -83,8 +97,21 @@ if(FLOWPIPE_ENABLE_OTEL)
     )
 endif()
 
+# Directory StageFactory loads relative plugin names from when
+# FLOW_PIPE_PLUGIN_PATH is unset: where the in-tree stages are installed
+# (/opt/flow-pipe/plugins in the runtime image, which installs to /opt/flow-pipe).
+set(FLOWPIPE_DEFAULT_PLUGIN_DIR "${CMAKE_INSTALL_PREFIX}/plugins" CACHE PATH
+        "Compiled-in default plugin directory (overridden at run time by FLOW_PIPE_PLUGIN_PATH)")
+
 target_compile_definitions(flowpipe_runtime
         PUBLIC $<$<BOOL:${FLOWPIPE_ENABLE_OTEL}>:FLOWPIPE_ENABLE_OTEL>
+        PRIVATE FLOWPIPE_DEFAULT_PLUGIN_DIR="${FLOWPIPE_DEFAULT_PLUGIN_DIR}"
+)
+
+# Installed RPATH: <prefix>/<libdir>, so libraries installed alongside the
+# runtime resolve without LD_LIBRARY_PATH (as for flow_runtime below).
+set_target_properties(flowpipe_runtime PROPERTIES
+        INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
 )
 
 # ------------------------------------------------------------
@@ -121,12 +148,19 @@ add_executable(flow_runtime
         cmd/flow_runtime/main.cc
 )
 
+# No flowpipe_proto here: the generated code lives in libflowpipe_runtime.so
+# (see above).
 target_link_libraries(flow_runtime
         PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         yaml-cpp
         spdlog::spdlog
+)
+
+# <prefix>/bin/flow_runtime finds <prefix>/<libdir>/libflowpipe_runtime.so
+# without LD_LIBRARY_PATH.
+set_target_properties(flow_runtime PROPERTIES
+        INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
 )
 
 if(COMMAND flowpipe_harden)
@@ -140,7 +174,6 @@ endif()
 # ============================================================
 # Install + CMake package config
 # ============================================================
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 # ------------------------------------------------------------

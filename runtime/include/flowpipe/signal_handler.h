@@ -4,6 +4,9 @@
 
 namespace flowpipe {
 
+// Process-wide: the handlers, the recorded signal and the stop flag are
+// globals, so only one install() may be active at a time. Runtime::run()
+// enforces that by refusing to run concurrently with another run().
 class SignalHandler {
  public:
   // Install handlers for SIGINT and SIGTERM and clear any signal recorded by
@@ -22,6 +25,10 @@ class SignalHandler {
   // Must be called periodically from the main thread (not from a signal handler).
   // Returns true if a signal was relayed.
   static bool relay() noexcept;
+
+  // The SIGINT/SIGTERM received since install() (its signal number), or 0
+  // if none has been. Safe to call from any thread.
+  static int received_signal() noexcept;
 };
 
 }  // namespace flowpipe

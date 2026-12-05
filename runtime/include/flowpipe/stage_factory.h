@@ -27,7 +27,12 @@ class StageLoader {
 
 class StageFactory : public StageLoader {
  public:
-  explicit StageFactory(std::string plugin_dir = "/opt/flow-pipe/plugins");
+  // Plugin directory used when none is given: $FLOW_PIPE_PLUGIN_PATH if set
+  // and non-empty, else the compiled-in default (<install prefix>/plugins,
+  // i.e. /opt/flow-pipe/plugins in the runtime image).
+  static std::string DefaultPluginDir();
+
+  explicit StageFactory(std::string plugin_dir = DefaultPluginDir());
 
   LoadedPlugin load(const std::string& plugin_name) override;
   void unload(LoadedPlugin& plugin) override;

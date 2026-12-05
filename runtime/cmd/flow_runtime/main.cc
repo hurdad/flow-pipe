@@ -1,6 +1,7 @@
 #include <google/protobuf/util/json_util.h>
 #include <yaml-cpp/yaml.h>
 
+#include <csignal>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -24,18 +25,23 @@
 static bool LoadFromYaml(const std::string& path, flowpipe::v1::FlowSpec& flow) {
   FP_LOG_DEBUG_FMT("loading flow spec from YAML: {}", path);
 
-  YAML::Node root;
+  // Parsing and conversion both throw on bad input: YAML::Exception for
+  // syntax errors (and YAML::BadConversion and friends), YamlToJsonError for
+  // non-scalar keys or a document that exceeds the conversion limits (alias
+  // bombs, excessive nesting). Every one of them is a user error: report it
+  // and fail, never terminate.
+  std::stringstream json;
   try {
-    root = YAML::LoadFile(path);
+    const YAML::Node root = YAML::LoadFile(path);
+    FP_LOG_DEBUG("yaml parsed successfully, converting to JSON");
+    flowpipe::util::yaml_to_json(root, json);
   } catch (const YAML::Exception& e) {
     std::cerr << "yaml parse error: " << e.what() << "\n";
     return false;
+  } catch (const std::exception& e) {
+    std::cerr << "yaml conversion error: " << e.what() << "\n";
+    return false;
   }
-
-  FP_LOG_DEBUG("yaml parsed successfully, converting to JSON");
-
-  std::stringstream json;
-  flowpipe::util::yaml_to_json(root, json);
 
   google::protobuf::util::JsonParseOptions opts;
   opts.ignore_unknown_fields = false;
@@ -89,6 +95,12 @@ static bool LoadFromJson(const std::string& path, flowpipe::v1::FlowSpec& flow) 
 // ============================================================
 
 int main(int argc, char** argv) {
+  // A sink writing to a closed pipe or socket (e.g. `flow_runtime f.yaml |
+  // head`) must get EPIPE and handle it, not kill the whole process with
+  // SIGPIPE. Ignored dispositions are inherited across exec, but the runtime
+  // never execs anything.
+  (void)std::signal(SIGPIPE, SIG_IGN);
+
   // Ensure spdlog is configured before emitting any FP_LOG_* macros.
   flowpipe::observability::InitLocalLogging(/*debug=*/false);
 

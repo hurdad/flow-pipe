@@ -1,4 +1,11 @@
 @PACKAGE_INIT@
 
+# Dependencies that appear in the exported targets' public interface:
+# flowpipe::flowpipe_runtime and flowpipe::flowpipe_proto link
+# protobuf::libprotobuf PUBLIC (the public headers include generated
+# protobuf code and google/protobuf/struct.pb.h).
+include(CMakeFindDependencyMacro)
+find_dependency(Protobuf)
+
 # Import exported Flow-Pipe targets
 include("${CMAKE_CURRENT_LIST_DIR}/flowpipeTargets.cmake")

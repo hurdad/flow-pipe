@@ -138,6 +138,13 @@ endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Hardening.cmake)
 
 # --------------------------------------------------
+# Install layout (CMAKE_INSTALL_LIBDIR etc.), used by the runtime's and the
+# stages' install rules and RPATHs.
+# --------------------------------------------------
+
+include(GNUInstallDirs)
+
+# --------------------------------------------------
 # Subdirectories
 # --------------------------------------------------
 

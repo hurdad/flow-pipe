@@ -5,12 +5,15 @@
 #include <atomic>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include "flowpipe/payload.h"
+#include "flowpipe/plugin.h"
 #include "flowpipe/protobuf_config.h"
 #include "flowpipe/signal_handler.h"
 #include "flowpipe/stage_factory.h"
@@ -69,6 +72,61 @@ TEST(YamlToJsonTest, EscapesQuotesBackslashesAndControlCharacters) {
   std::ostringstream out;
   util::json_escape_string(std::string("q\"b\\n\nr\rt\tbs\bff\f") + '\x01', out);
   EXPECT_EQ(out.str(), R"("q\"b\\n\nr\rt\tbs\u0008ff\u000c\u0001")");
+}
+
+// Converts with explicit limits; returns the YamlToJsonError message, or ""
+// if conversion succeeded.
+std::string ConversionError(const std::string& yaml, util::YamlToJsonLimits limits = {}) {
+  std::ostringstream out;
+  try {
+    util::yaml_to_json(YAML::Load(yaml), out, limits);
+  } catch (const util::YamlToJsonError& ex) {
+    EXPECT_TRUE(out.str().empty()) << "partial output written";
+    return ex.what();
+  }
+  return {};
+}
+
+TEST(YamlToJsonTest, NonScalarKeysAreRejected) {
+  // yaml-cpp would throw a bare YAML::BadConversion from as<std::string>().
+  EXPECT_NE(ConversionError("? [a, b]\n: 1\n").find("line 1 is not a scalar"), std::string::npos);
+  EXPECT_NE(ConversionError("x:\n  ? {k: v}\n  : 1\n").find("not a scalar"), std::string::npos);
+}
+
+TEST(YamlToJsonTest, DefaultLimits) {
+  const util::YamlToJsonLimits limits;
+  EXPECT_EQ(limits.max_depth, 256u);
+  EXPECT_EQ(limits.max_output_bytes, std::size_t{64} << 20);
+}
+
+TEST(YamlToJsonTest, NestingDepthIsLimited) {
+  const std::string ok = std::string(256, '[') + std::string(256, ']');
+  EXPECT_EQ(ConversionError(ok), "");
+  const std::string deep = std::string(257, '[') + std::string(257, ']');
+  EXPECT_NE(ConversionError(deep).find("nests deeper than 256 levels"), std::string::npos);
+  EXPECT_NE(ConversionError("a: {b: {c: 1}}", {.max_depth = 2}).find("deeper than 2"),
+            std::string::npos);
+}
+
+TEST(YamlToJsonTest, AliasExpansionIsBounded) {
+  // Each level references the previous one 9 times: 9^6 scalars once fully
+  // expanded. Conversion must stop at the output limit, not expand it all.
+  std::string yaml = "a: &a [x, x, x, x, x, x, x, x, x]\n";
+  const char* prev = "a";
+  for (const char* level : {"b", "c", "d", "e", "f"}) {
+    yaml += std::string(level) + ": &" + level + " [";
+    for (int i = 0; i < 9; ++i) {
+      yaml += std::string(i ? ", *" : "*") + prev;
+    }
+    yaml += "]\n";
+    prev = level;
+  }
+  EXPECT_NE(ConversionError(yaml, {.max_output_bytes = 4096}).find("more than 4096 bytes"),
+            std::string::npos);
+  // Exactly at the limit is fine.
+  EXPECT_EQ(ConversionError("[ab]", {.max_output_bytes = 6}), "");
+  EXPECT_NE(ConversionError("[abc]", {.max_output_bytes = 6}).find("more than 6 bytes"),
+            std::string::npos);
 }
 
 TEST(YamlToJsonTest, ConvertedFlowParsesIntoFlowSpec) {
@@ -214,14 +272,116 @@ TEST(StageFactoryTest, RejectsEmptyPluginName) {
   EXPECT_NE(LoadError(factory, "").find("must not be empty"), std::string::npos);
 }
 
+// A fresh directory under $TMPDIR (or /tmp), removed on destruction.
+class TempDir {
+ public:
+  TempDir() {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string pattern =
+        std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/flowpipe-util-test-XXXXXX";
+    if (::mkdtemp(pattern.data()) == nullptr) {
+      throw std::runtime_error("mkdtemp failed");
+    }
+    path_ = std::filesystem::canonical(pattern);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+
+  const std::filesystem::path& path() const {
+    return path_;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
 TEST(StageFactoryTest, ResolvesRelativeNamesUnderPluginDir) {
-  StageFactory factory("/nonexistent-plugin-dir/");
-  // dlopen fails (nothing is there), and its message names the resolved path.
-  EXPECT_NE(
-      LoadError(factory, "sub/./libstage_x.so").find("/nonexistent-plugin-dir/sub/libstage_x.so"),
-      std::string::npos);
+  TempDir dir;
+  StageFactory factory(dir.path().string() + "/");
+  // Nothing is there: the error names the resolved path.
+  EXPECT_NE(LoadError(factory, "sub/./libstage_x.so")
+                .find("plugin not found: " + dir.path().string() + "/sub/libstage_x.so"),
+            std::string::npos);
   // "..x" is an ordinary file name, not a parent reference.
-  EXPECT_NE(LoadError(factory, "..libstage_x.so").find("/nonexistent-plugin-dir/..libstage_x.so"),
+  EXPECT_NE(LoadError(factory, "..libstage_x.so")
+                .find("plugin not found: " + dir.path().string() + "/..libstage_x.so"),
+            std::string::npos);
+}
+
+TEST(StageFactoryTest, MissingPluginDirectoryIsReported) {
+  StageFactory factory("/nonexistent-plugin-dir");
+  EXPECT_NE(LoadError(factory, "libstage_x.so")
+                .find("cannot resolve plugin directory /nonexistent-plugin-dir"),
+            std::string::npos);
+}
+
+TEST(StageFactoryTest, SymlinksMustStayInsidePluginDir) {
+  TempDir outside;
+  TempDir dir;
+  namespace fs = std::filesystem;
+  fs::copy_file(FP_GOOD_ABI_PLUGIN, dir.path() / "libstage_real.so");
+  fs::copy_file(FP_GOOD_ABI_PLUGIN, outside.path() / "libstage_evil.so");
+  // In-directory symlink: allowed, loads the canonical target.
+  fs::create_symlink(dir.path() / "libstage_real.so", dir.path() / "libstage_link.so");
+  // Symlinks leading out of the directory, to a file or via a directory.
+  fs::create_symlink(outside.path() / "libstage_evil.so", dir.path() / "libstage_out.so");
+  fs::create_symlink(outside.path(), dir.path() / "sub");
+
+  StageFactory factory(dir.path().string());
+  LoadedPlugin plugin = factory.load("libstage_link.so");
+  EXPECT_EQ(plugin.path, (dir.path() / "libstage_real.so").string());
+  EXPECT_NE(plugin.create, nullptr);
+  factory.unload(plugin);
+
+  EXPECT_NE(LoadError(factory, "libstage_out.so").find("escapes plugin directory"),
+            std::string::npos);
+  EXPECT_NE(LoadError(factory, "sub/libstage_evil.so").find("escapes plugin directory"),
+            std::string::npos);
+}
+
+TEST(StageFactoryTest, PluginDirectoryFromEnvironment) {
+  unsetenv("FLOW_PIPE_PLUGIN_PATH");
+  const std::string compiled_in = StageFactory::DefaultPluginDir();
+  EXPECT_FALSE(compiled_in.empty());
+
+  TempDir dir;
+  std::filesystem::copy_file(FP_GOOD_ABI_PLUGIN, dir.path() / "libstage_env.so");
+  setenv("FLOW_PIPE_PLUGIN_PATH", dir.path().c_str(), 1);
+  EXPECT_EQ(StageFactory::DefaultPluginDir(), dir.path().string());
+  StageFactory factory;  // picks the directory up from the environment
+  LoadedPlugin plugin = factory.load("libstage_env.so");
+  EXPECT_EQ(plugin.path, (dir.path() / "libstage_env.so").string());
+  factory.unload(plugin);
+
+  // Empty means unset.
+  setenv("FLOW_PIPE_PLUGIN_PATH", "", 1);
+  EXPECT_EQ(StageFactory::DefaultPluginDir(), compiled_in);
+  unsetenv("FLOW_PIPE_PLUGIN_PATH");
+}
+
+TEST(StageFactoryTest, AbiVersionHandshake) {
+  StageFactory factory("/nonexistent-plugin-dir");
+
+  LoadedPlugin plugin = factory.load(FP_GOOD_ABI_PLUGIN);
+  EXPECT_NE(plugin.create, nullptr);
+  EXPECT_NE(plugin.destroy, nullptr);
+  factory.unload(plugin);
+
+  const std::string expected = "expected stage ABI version " + std::to_string(kStageAbiVersion);
+  const std::string missing = LoadError(factory, FP_NO_ABI_PLUGIN);
+  EXPECT_NE(missing.find("does not export flowpipe_stage_abi_version()"), std::string::npos)
+      << missing;
+  EXPECT_NE(missing.find(expected), std::string::npos) << missing;
+
+  const std::string mismatch = LoadError(factory, FP_BAD_ABI_PLUGIN);
+  EXPECT_NE(mismatch.find("has version 999, runtime expects 1"), std::string::npos) << mismatch;
+
+  // A library that is not a plugin at all is still rejected.
+  EXPECT_NE(LoadError(factory, FP_NON_PLUGIN_LIBRARY).find("invalid stage plugin ABI"),
             std::string::npos);
 }
 
@@ -262,6 +422,17 @@ TEST(SignalHandlerTest, RelaysSignalToStopFlag) {
   EXPECT_TRUE(SignalHandler::relay());
   EXPECT_TRUE(stop.load());
   SignalHandler::uninstall();
+}
+
+TEST(SignalHandlerTest, ReportsWhichSignalArrived) {
+  for (const int sig : {SIGINT, SIGTERM}) {
+    std::atomic<bool> stop{false};
+    SignalHandler::install(stop);
+    EXPECT_EQ(SignalHandler::received_signal(), 0);
+    ASSERT_EQ(std::raise(sig), 0);
+    EXPECT_EQ(SignalHandler::received_signal(), sig);
+    SignalHandler::uninstall();
+  }
 }
 
 TEST(SignalHandlerTest, InstallClearsSignalFromPreviousRun) {

@@ -2,10 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
 
 #include "flowpipe/observability/defaults.h"
+#include "flowpipe/observability/jemalloc_stats.h"
 #include "flowpipe/observability/logging.h"
 #include "flowpipe/observability/observability_state.h"
 #include "flowpipe/payload.h"
@@ -145,6 +147,57 @@ TEST(ObservabilityDefaultsTest, SslCredentialSelection) {
   EXPECT_FALSE(LoadFromEnv().otlp_use_ssl_credentials);
 }
 
+TEST(ObservabilityDefaultsTest, OtlpHttpSignalUrl) {
+  EXPECT_EQ(OtlpHttpSignalUrl("http://c:4318", "traces"), "http://c:4318/v1/traces");
+  EXPECT_EQ(OtlpHttpSignalUrl("https://c:4318//", "logs"), "https://c:4318/v1/logs");
+}
+
+TEST(ObservabilityDefaultsTest, OtlpHttpUrlsDefaultToPort4318) {
+  for (const char* var : {"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                          "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "FLOWPIPE_OTEL_HTTP_ENDPOINT",
+                          "OTEL_EXPORTER_OTLP_ENDPOINT"}) {
+    unsetenv(var);
+  }
+  GlobalDefaults d = LoadFromEnv();
+  EXPECT_EQ(d.otlp_http_traces_url, "http://localhost:4318/v1/traces");
+  EXPECT_EQ(d.otlp_http_logs_url, "http://localhost:4318/v1/logs");
+  EXPECT_EQ(d.otlp_http_metrics_url, "http://localhost:4318/v1/metrics");
+  // The gRPC default is unchanged.
+  EXPECT_EQ(d.otlp_endpoint, "localhost:4317");
+
+  // A host:port generic endpoint is the gRPC form, not a URL: ignored.
+  setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317", 1);
+  EXPECT_EQ(LoadFromEnv().otlp_http_traces_url, "http://localhost:4318/v1/traces");
+
+  // A URL generic endpoint gets the per-signal path appended.
+  setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318/", 1);
+  d = LoadFromEnv();
+  EXPECT_EQ(d.otlp_http_traces_url, "http://collector:4318/v1/traces");
+  EXPECT_EQ(d.otlp_http_metrics_url, "http://collector:4318/v1/metrics");
+
+  // FLOWPIPE_OTEL_HTTP_ENDPOINT wins over the generic OTEL variable.
+  setenv("FLOWPIPE_OTEL_HTTP_ENDPOINT", "https://fp:4318", 1);
+  EXPECT_EQ(LoadFromEnv().otlp_http_logs_url, "https://fp:4318/v1/logs");
+
+  // Signal-specific variables are used as-is and win over everything.
+  setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://logs:9999/custom", 1);
+  d = LoadFromEnv();
+  EXPECT_EQ(d.otlp_http_logs_url, "http://logs:9999/custom");
+  EXPECT_EQ(d.otlp_http_traces_url, "https://fp:4318/v1/traces");
+}
+
+// ------------------------------------------------------------------
+// jemalloc statistics
+// ------------------------------------------------------------------
+
+TEST(JemallocStatsTest, ReadsEveryStatistic) {
+  JemallocStats stats;
+  // Every mallctl name is valid (the old stats.nmalloc / stats.ndalloc were
+  // not) and the epoch refresh succeeds.
+  EXPECT_TRUE(ReadJemallocStats(&stats));
+  EXPECT_FALSE(ReadJemallocStats(nullptr));
+}
+
 // ------------------------------------------------------------------
 // InitFromProto / ShutdownObservability
 // ------------------------------------------------------------------
@@ -226,6 +279,29 @@ TEST(ObservabilityInitTest, AllSignalsHttpSimpleProcessorsCountersOnly) {
   InitFromProto(&cfg);
   ExerciseSignals();
   RunPipeline();
+  ShutdownObservability();
+}
+
+TEST(ObservabilityInitTest, HttpTransportWithoutOverrideUsesHttpDefaults) {
+  // No flow-level endpoint override: the HTTP exporters must get an
+  // http:// URL (here the dead port), not the gRPC host:port default.
+  EnableAllSignalsInEnv();
+  unsetenv("FLOWPIPE_ALLOW_FLOW_ENDPOINT_OVERRIDES");
+  setenv("FLOWPIPE_OTEL_HTTP_ENDPOINT", "http://127.0.0.1:1", 1);
+  ObservabilityConfig cfg = AllSignals();
+  cfg.set_transport(flowpipe::v1::OTLP_TRANSPORT_HTTP);
+  cfg.mutable_metrics()->set_collection_interval_ms(50);
+
+  InitFromProto(&cfg);
+  auto& state = GetOtelState();
+  EXPECT_TRUE(state.tracer_provider);
+  EXPECT_TRUE(state.logger_provider);
+  EXPECT_TRUE(state.meter_provider);
+  EXPECT_EQ(state.jemalloc_instruments.size(), 6u);
+  ExerciseSignals();
+  // Force a collection so the jemalloc gauge callbacks run.
+  // (The export itself fails: nothing listens there.)
+  (void)state.meter_provider->ForceFlush(std::chrono::milliseconds(500));
   ShutdownObservability();
 }
 

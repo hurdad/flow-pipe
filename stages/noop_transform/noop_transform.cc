@@ -79,6 +79,9 @@ class NoopTransform final : public ITransformStage, public ConfigurableStage {
   NoopTransformConfig config_{};
 };
 
+// Lets the runtime check that this plugin was built against compatible headers.
+FLOWPIPE_DECLARE_STAGE_ABI();
+
 extern "C" {
 
 FLOWPIPE_PLUGIN_API IStage* flowpipe_create_stage() {

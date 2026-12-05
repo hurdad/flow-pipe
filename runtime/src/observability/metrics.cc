@@ -5,11 +5,12 @@
 #if FLOWPIPE_ENABLE_OTEL
 
 #include <chrono>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 
-// jemalloc
-#include <jemalloc/jemalloc.h>
+#include "flowpipe/observability/jemalloc_stats.h"
 
 // ---- OpenTelemetry: Metrics (API)
 #include <opentelemetry/metrics/provider.h>
@@ -38,13 +39,44 @@ namespace flowpipe::observability {
 // ------------------------------------------------------------
 // jemalloc helper
 // ------------------------------------------------------------
-static uint64_t JemallocStat(const char* name) {
-  uint64_t value = 0;
-  size_t sz = sizeof(value);
-  if (mallctl(name, &value, &sz, nullptr, 0) != 0) {
-    return 0;
+// Each observable gauge has its own callback, and the SDK invokes them one
+// after another during a collection. Refreshing jemalloc's stats (the
+// "epoch" mallctl, which is not free) in every callback would be wasteful
+// and would mix values from different refreshes, so the first callback of a
+// collection refreshes a shared snapshot and the others, invoked within
+// kJemallocSnapshotMaxAge of it, reuse it.
+constexpr std::chrono::milliseconds kJemallocSnapshotMaxAge{100};
+
+static JemallocStats JemallocSnapshot() {
+  static std::mutex mu;
+  static JemallocStats snapshot;
+  static std::chrono::steady_clock::time_point refreshed;
+  static bool have_snapshot = false;
+
+  std::lock_guard<std::mutex> lock(mu);
+  const auto now = std::chrono::steady_clock::now();
+  if (!have_snapshot || now - refreshed >= kJemallocSnapshotMaxAge) {
+    (void)ReadJemallocStats(&snapshot);
+    refreshed = now;
+    have_snapshot = true;
   }
-  return value;
+  return snapshot;
+}
+
+// Gauge index -> JemallocStats field. The callback's state pointer points
+// at an entry of this array (static storage, so it outlives the provider).
+using JemallocField = uint64_t JemallocStats::*;
+static const JemallocField kJemallocFields[] = {
+    &JemallocStats::allocated, &JemallocStats::active,  &JemallocStats::resident,
+    &JemallocStats::mapped,    &JemallocStats::nmalloc, &JemallocStats::ndalloc,
+};
+
+static void JemallocCallback(opentelemetry::metrics::ObserverResult observer, void* state) {
+  const JemallocField field = *static_cast<const JemallocField*>(state);
+  auto observer_long = opentelemetry::nostd::get<
+      opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(observer);
+  const JemallocStats stats = JemallocSnapshot();
+  observer_long->Observe(static_cast<int64_t>(stats.*field));
 }
 
 // ------------------------------------------------------------
@@ -102,12 +134,12 @@ void InitMetrics(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
   // ----------------------------------------------------------
   // Endpoint & transport
   // ----------------------------------------------------------
-  std::string endpoint = global.otlp_endpoint;
+  // A flow-level override (when policy allows it) is used as-is for either
+  // transport. Otherwise gRPC uses the host:port default and HTTP its own
+  // per-signal URL (http://localhost:4318/v1/<signal> unless configured).
+  const bool endpoint_override = !cfg->otlp_endpoint().empty() && global.allow_endpoint_overrides;
+  std::string endpoint = endpoint_override ? cfg->otlp_endpoint() : global.otlp_endpoint;
   auto transport = flowpipe::v1::OTLP_TRANSPORT_GRPC;
-
-  if (!cfg->otlp_endpoint().empty() && global.allow_endpoint_overrides) {
-    endpoint = cfg->otlp_endpoint();
-  }
 
   if (cfg->transport() != flowpipe::v1::OTLP_TRANSPORT_UNSPECIFIED) {
     transport = cfg->transport();
@@ -120,7 +152,7 @@ void InitMetrics(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
 
   if (transport == flowpipe::v1::OTLP_TRANSPORT_HTTP) {
     otlp::OtlpHttpMetricExporterOptions opts;
-    opts.url = endpoint;
+    opts.url = endpoint_override ? endpoint : global.otlp_http_metrics_url;
     exporter = otlp::OtlpHttpMetricExporterFactory::Create(opts);
   } else {
     otlp::OtlpGrpcMetricExporterOptions opts;
@@ -177,65 +209,12 @@ void InitMetrics(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
 
     state.jemalloc_instruments = {allocated, active, resident, mapped, nmalloc, ndalloc};
 
-    allocated->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.allocated")));
-        },
-        nullptr);
-
-    active->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.active")));
-        },
-        nullptr);
-
-    resident->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.resident")));
-        },
-        nullptr);
-
-    mapped->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.mapped")));
-        },
-        nullptr);
-
-    nmalloc->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.nmalloc")));
-        },
-        nullptr);
-
-    ndalloc->AddCallback(
-        [](opentelemetry::metrics::ObserverResult observer, void*) {
-          auto observer_long = opentelemetry::nostd::get<
-              opentelemetry::nostd::shared_ptr<opentelemetry::metrics::ObserverResultT<int64_t>>>(
-              observer);
-
-          observer_long->Observe(static_cast<int64_t>(JemallocStat("stats.ndalloc")));
-        },
-        nullptr);
+    // Same order as kJemallocFields.
+    static_assert(std::size(kJemallocFields) == 6);
+    for (size_t i = 0; i < state.jemalloc_instruments.size(); ++i) {
+      state.jemalloc_instruments[i]->AddCallback(JemallocCallback,
+                                                 const_cast<JemallocField*>(&kJemallocFields[i]));
+    }
   }
 
   if (debug) {

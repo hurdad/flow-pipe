@@ -43,22 +43,36 @@ static std::string SafeStageName(const IStage* stage, const char* kind) {
   return std::string("<unnamed ") + kind + " stage>";
 }
 
+// Schema mismatches drop the record. The first drop of each runner is
+// logged as an error with the details; later ones only at debug level, since
+// a misconfigured flow would otherwise log one error per record. The runtime
+// reports the per-stage totals (RecordSchemaDrop) instead.
+#define FP_LOG_SCHEMA_DROP(logged, ...) \
+  do {                                  \
+    if (!(logged)) {                    \
+      (logged) = true;                  \
+      FP_LOG_ERROR_FMT(__VA_ARGS__);    \
+    } else {                            \
+      FP_LOG_DEBUG_FMT(__VA_ARGS__);    \
+    }                                   \
+  } while (0)
+
 static inline bool ValidateInputSchema(const QueueRuntime& queue, const Payload& payload,
-                                       const char* stage_name) {
+                                       const char* stage_name, bool& logged) {
   if (queue.schema_id.empty()) {
     return true;
   }
 
   if (payload.meta.schema_id.empty()) {
-    FP_LOG_ERROR_FMT("stage '{}' received payload without schema_id on queue '{}'", stage_name,
-                     queue.name);
+    FP_LOG_SCHEMA_DROP(logged, "stage '{}' received payload without schema_id on queue '{}'",
+                       stage_name, queue.name);
     return false;
   }
 
   if (payload.meta.schema_id != queue.schema_id) {
-    FP_LOG_ERROR_FMT(
-        "stage '{}' received payload with schema_id '{}' on queue '{}' (expected '{}')", stage_name,
-        payload.meta.schema_id, queue.name, queue.schema_id);
+    FP_LOG_SCHEMA_DROP(
+        logged, "stage '{}' received payload with schema_id '{}' on queue '{}' (expected '{}')",
+        stage_name, payload.meta.schema_id, queue.name, queue.schema_id);
     return false;
   }
 
@@ -66,7 +80,7 @@ static inline bool ValidateInputSchema(const QueueRuntime& queue, const Payload&
 }
 
 static inline bool ApplyOutputSchema(const QueueRuntime& queue, Payload& payload,
-                                     const char* stage_name) {
+                                     const char* stage_name, bool& logged) {
   if (queue.schema_id.empty()) {
     return true;
   }
@@ -77,14 +91,20 @@ static inline bool ApplyOutputSchema(const QueueRuntime& queue, Payload& payload
   }
 
   if (payload.meta.schema_id != queue.schema_id) {
-    FP_LOG_ERROR_FMT(
-        "stage '{}' produced payload with schema_id '{}' for queue '{}' (expected "
-        "'{}')",
+    FP_LOG_SCHEMA_DROP(
+        logged, "stage '{}' produced payload with schema_id '{}' for queue '{}' (expected '{}')",
         stage_name, payload.meta.schema_id, queue.name, queue.schema_id);
     return false;
   }
 
   return true;
+}
+
+static inline void RecordSchemaDrop(StageMetrics* metrics, const std::string& stage_name) {
+  if (metrics) {
+    metrics->RecordStageError(stage_name.c_str());
+    metrics->RecordSchemaDrop(stage_name.c_str());
+  }
 }
 
 #if FLOWPIPE_ENABLE_OTEL
@@ -144,6 +164,7 @@ bool RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
   const std::string stage_name = SafeStageName(stage, "source");
   // Set when the plugin throws, so Runtime::run can report the failure.
   bool failed = false;
+  bool schema_drop_logged = false;
   FP_LOG_DEBUG_FMT("source stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -198,10 +219,8 @@ bool RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
       break;
     }
 
-    if (!ApplyOutputSchema(output, payload, stage_name.c_str())) {
-      if (metrics) {
-        metrics->RecordStageError(stage_name.c_str());
-      }
+    if (!ApplyOutputSchema(output, payload, stage_name.c_str(), schema_drop_logged)) {
+      RecordSchemaDrop(metrics, stage_name);
       continue;
     }
 
@@ -232,6 +251,7 @@ bool RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
   const std::string stage_name = SafeStageName(stage, "transform");
   // Set when the plugin throws, so Runtime::run can report the failure.
   bool failed = false;
+  bool schema_drop_logged = false;
   FP_LOG_DEBUG_FMT("transform stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -251,10 +271,8 @@ bool RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
       metrics->RecordQueueDequeue(input, in_payload);
     }
 
-    if (!ValidateInputSchema(input, in_payload, stage_name.c_str())) {
-      if (metrics) {
-        metrics->RecordStageError(stage_name.c_str());
-      }
+    if (!ValidateInputSchema(input, in_payload, stage_name.c_str(), schema_drop_logged)) {
+      RecordSchemaDrop(metrics, stage_name);
       continue;
     }
 
@@ -324,10 +342,8 @@ bool RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
       metrics->RecordStageLatency(stage_name.c_str(), end_ns - start_ns);
     }
 
-    if (!ApplyOutputSchema(output, out_payload, stage_name.c_str())) {
-      if (metrics) {
-        metrics->RecordStageError(stage_name.c_str());
-      }
+    if (!ApplyOutputSchema(output, out_payload, stage_name.c_str(), schema_drop_logged)) {
+      RecordSchemaDrop(metrics, stage_name);
       continue;
     }
 
@@ -354,6 +370,7 @@ bool RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
   const std::string stage_name = SafeStageName(stage, "sink");
   // Set when the plugin throws, so Runtime::run can report the failure.
   bool failed = false;
+  bool schema_drop_logged = false;
   FP_LOG_DEBUG_FMT("sink stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -373,10 +390,8 @@ bool RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
       metrics->RecordQueueDequeue(input, payload);
     }
 
-    if (!ValidateInputSchema(input, payload, stage_name.c_str())) {
-      if (metrics) {
-        metrics->RecordStageError(stage_name.c_str());
-      }
+    if (!ValidateInputSchema(input, payload, stage_name.c_str(), schema_drop_logged)) {
+      RecordSchemaDrop(metrics, stage_name);
       continue;
     }
 

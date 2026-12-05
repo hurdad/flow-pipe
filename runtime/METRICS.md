@@ -105,7 +105,25 @@ Labels are intentionally low-cardinality to ensure safe operation at scale.
 - **Labels:**
     - `stage` – stage name
 - **Emitted when:**  
-  The runtime records a stage error.
+  The runtime records a stage error: the stage threw, or a record was
+  dropped because its `schema_id` did not match the queue's schema.
+
+---
+
+### jemalloc gauges
+
+Observable gauges registered unless `metrics.jemalloc_metrics_disabled` or
+`metrics.counters_only` is set. jemalloc's statistics are refreshed (`epoch`
+mallctl) once per collection.
+
+| Metric Name | Source (mallctl) |
+|------------|------------------|
+| `flowpipe.jemalloc.allocated.bytes` | `stats.allocated` |
+| `flowpipe.jemalloc.active.bytes` | `stats.active` |
+| `flowpipe.jemalloc.resident.bytes` | `stats.resident` |
+| `flowpipe.jemalloc.mapped.bytes` | `stats.mapped` |
+| `flowpipe.jemalloc.nmalloc` | `stats.arenas.<MALLCTL_ARENAS_ALL>.{small,large}.nmalloc` (sum; cumulative) |
+| `flowpipe.jemalloc.ndalloc` | `stats.arenas.<MALLCTL_ARENAS_ALL>.{small,large}.ndalloc` (sum; cumulative) |
 
 ---
 

@@ -1,11 +1,22 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "payload.h"
 #include "stop_token.h"
 
+// Version of the stage plugin ABI: the layout and semantics of every type in
+// this header (StageContext, StopToken, Payload, the stage interfaces) and of
+// the extern "C" entry points in plugin.h. Plugins export it through
+// FLOWPIPE_DECLARE_STAGE_ABI() (plugin.h); StageFactory refuses to load a
+// plugin that does not export it or reports a different value. Bump it on any
+// change that would make a plugin built against the old headers misbehave.
+#define FLOWPIPE_STAGE_ABI_VERSION 1u
+
 namespace flowpipe {
+
+constexpr uint32_t kStageAbiVersion = FLOWPIPE_STAGE_ABI_VERSION;
 
 /**
  * Execution context passed to all stages.

@@ -87,11 +87,12 @@ void InitTracing(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
   // ----------------------------------------------------------
   // Endpoint & transport resolution
   // ----------------------------------------------------------
-  std::string endpoint = global.otlp_endpoint;
+  // A flow-level override (when policy allows it) is used as-is for either
+  // transport. Otherwise gRPC uses the host:port default and HTTP its own
+  // per-signal URL (http://localhost:4318/v1/<signal> unless configured).
+  const bool endpoint_override = !cfg->otlp_endpoint().empty() && global.allow_endpoint_overrides;
+  std::string endpoint = endpoint_override ? cfg->otlp_endpoint() : global.otlp_endpoint;
   auto transport = flowpipe::v1::OTLP_TRANSPORT_GRPC;
-
-  if (!cfg->otlp_endpoint().empty() && global.allow_endpoint_overrides)
-    endpoint = cfg->otlp_endpoint();
 
   if (cfg->transport() != flowpipe::v1::OTLP_TRANSPORT_UNSPECIFIED)
     transport = cfg->transport();
@@ -103,7 +104,7 @@ void InitTracing(const flowpipe::v1::ObservabilityConfig* cfg, const GlobalDefau
 
   if (transport == flowpipe::v1::OTLP_TRANSPORT_HTTP) {
     otlp::OtlpHttpExporterOptions opts;
-    opts.url = endpoint;
+    opts.url = endpoint_override ? endpoint : global.otlp_http_traces_url;
     exporter = otlp::OtlpHttpExporterFactory::Create(opts);
   } else {
     otlp::OtlpGrpcExporterOptions opts;

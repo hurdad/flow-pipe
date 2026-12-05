@@ -22,7 +22,13 @@ add_library(stage_noop_transform_proto STATIC
 )
 
 # Generated code: never run clang-tidy on it.
-set_target_properties(stage_noop_transform_proto PROPERTIES CXX_CLANG_TIDY "")
+set_target_properties(stage_noop_transform_proto PROPERTIES
+        CXX_CLANG_TIDY ""
+        # Linked only into the plugin: keep its symbols out of the plugin's
+        # dynamic symbol table too (see the plugin target below).
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES
+)
 
 target_link_libraries(stage_noop_transform_proto
         PUBLIC protobuf::libprotobuf
@@ -44,9 +50,21 @@ add_library(stage_noop_transform SHARED
         noop_transform.cc
 )
 
+# Hidden visibility: only the extern "C" entry points marked
+# FLOWPIPE_PLUGIN_API (create/destroy/ABI version) are exported, so the
+# plugin's internals (and its statically linked protobuf code) cannot clash
+# with symbols of the runtime or of other plugins. The runtime still
+# dynamic_casts the returned IStage* to the stage interfaces and to
+# ConfigurableStage: libstdc++ compares type_info by name, which works across
+# hidden copies of the same class.
+# INSTALL_RPATH: plugins are installed to <prefix>/plugins and link
+# libflowpipe_runtime.so from <prefix>/<libdir>.
 set_target_properties(stage_noop_transform PROPERTIES
         OUTPUT_NAME stage_noop_transform
         PREFIX "lib"
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES
+        INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
 )
 
 target_include_directories(stage_noop_transform
@@ -71,15 +89,4 @@ endif()
 
 install(TARGETS stage_noop_transform
         LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/plugins
-)
-# ------------------------------------------------------------
-# Plugin hardening (recommended)
-# ------------------------------------------------------------
-target_compile_options(stage_noop_transform PRIVATE
-        -Wall -Wextra -Wpedantic
-)
-
-set_target_properties(stage_noop_transform PROPERTIES
-        CXX_VISIBILITY_PRESET hidden
-        VISIBILITY_INLINES_HIDDEN YES
 )

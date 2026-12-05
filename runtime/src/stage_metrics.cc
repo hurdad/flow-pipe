@@ -142,4 +142,12 @@ void StageMetrics::RecordStageError(const char* stage_name) noexcept {
 #endif
 }
 
+// ------------------------------------------------------------
+// Schema drops: counted by the runtime's StageMetrics subclass; the
+// flowpipe.stage.errors metric above already covers them for OTel.
+// ------------------------------------------------------------
+void StageMetrics::RecordSchemaDrop(const char* stage_name) noexcept {
+  (void)stage_name;
+}
+
 }  // namespace flowpipe

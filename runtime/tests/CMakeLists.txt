@@ -26,7 +26,6 @@ add_executable(stage_registry_test
 target_link_libraries(stage_registry_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         ${GTEST_MAIN_TARGET}
 )
 gtest_discover_tests(stage_registry_test)
@@ -37,7 +36,6 @@ add_executable(stage_runner_test
 target_link_libraries(stage_runner_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         ${GTEST_MAIN_TARGET}
 )
 gtest_discover_tests(stage_runner_test)
@@ -48,7 +46,6 @@ add_executable(queue_test
 target_link_libraries(queue_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         ${GTEST_MAIN_TARGET}
 )
 gtest_discover_tests(queue_test)
@@ -60,7 +57,6 @@ add_executable(payload_meta_test
 target_link_libraries(payload_meta_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         ${GTEST_MAIN_TARGET}
 )
 gtest_discover_tests(payload_meta_test)
@@ -75,21 +71,40 @@ set(FLOWPIPE_TEST_PLUGIN_DEFS
     FP_STDOUT_SINK_PLUGIN="$<TARGET_FILE:stage_stdout_sink>"
     # A shared library that is not a stage plugin (no flowpipe_create_stage).
     FP_NON_PLUGIN_LIBRARY="$<TARGET_FILE:flowpipe_proto_shared_probe>"
+    FP_NO_ABI_PLUGIN="$<TARGET_FILE:flowpipe_test_plugin_noabi>"
+    FP_GOOD_ABI_PLUGIN="$<TARGET_FILE:flowpipe_test_plugin_goodabi>"
+    FP_BAD_ABI_PLUGIN="$<TARGET_FILE:flowpipe_test_plugin_badabi>"
 )
 
 # Minimal shared library without the plugin ABI, for the "invalid plugin" path.
 add_library(flowpipe_proto_shared_probe SHARED non_plugin_library.cc)
 
+# Plugins for the ABI handshake tests: no version symbol, the right
+# version, a foreign version (see abi_test_plugin.cc).
+foreach(mode_name IN ITEMS "0;noabi" "1;goodabi" "2;badabi")
+    list(GET mode_name 0 mode)
+    list(GET mode_name 1 name)
+    add_library(flowpipe_test_plugin_${name} SHARED abi_test_plugin.cc)
+    target_compile_definitions(flowpipe_test_plugin_${name} PRIVATE FP_TEST_ABI_MODE=${mode})
+    target_include_directories(flowpipe_test_plugin_${name}
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    set_target_properties(flowpipe_test_plugin_${name} PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN YES)
+endforeach()
+
 add_executable(util_test
     util_test.cc
 )
+target_compile_definitions(util_test PRIVATE ${FLOWPIPE_TEST_PLUGIN_DEFS})
 target_link_libraries(util_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         yaml-cpp
         ${GTEST_MAIN_TARGET}
 )
+add_dependencies(util_test flowpipe_proto_shared_probe flowpipe_test_plugin_noabi
+    flowpipe_test_plugin_goodabi flowpipe_test_plugin_badabi)
 gtest_discover_tests(util_test)
 
 add_executable(runtime_test
@@ -99,7 +114,6 @@ target_compile_definitions(runtime_test PRIVATE ${FLOWPIPE_TEST_PLUGIN_DEFS})
 target_link_libraries(runtime_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         # The job-drain regression test installs a delaying log sink.
         spdlog::spdlog
         ${GTEST_MAIN_TARGET}
@@ -115,7 +129,6 @@ target_compile_definitions(observability_test PRIVATE ${FLOWPIPE_TEST_PLUGIN_DEF
 target_link_libraries(observability_test
     PRIVATE
         flowpipe_runtime
-        flowpipe_proto
         ${GTEST_MAIN_TARGET}
 )
 if(FLOWPIPE_ENABLE_OTEL)
@@ -191,6 +204,72 @@ stages:
     threads: 1
     input_queue: q1
 ")
+
+# Endless flows for the shutdown tests (stopped with SIGTERM).
+foreach(mode IN ITEMS JOB STREAMING)
+    string(TOLOWER "${mode}" lower)
+    file(GENERATE OUTPUT ${FP_CLI_DIR}/endless_${lower}.yaml CONTENT "\
+execution:
+  mode: EXECUTION_MODE_${mode}
+queues:
+  - name: q1
+    capacity: 8
+stages:
+  - name: src
+    type: noop_source
+    plugin: $<TARGET_FILE:stage_noop_source>
+    threads: 1
+    output_queue: q1
+    config:
+      delay_ms: 2
+  - name: sink
+    type: stdout_sink
+    plugin: $<TARGET_FILE:stage_stdout_sink>
+    threads: 1
+    input_queue: q1
+")
+endforeach()
+
+# Hostile YAML: a non-scalar mapping key, nesting beyond the 256-level
+# limit, and an alias bomb that would expand to gigabytes of JSON.
+file(GENERATE OUTPUT ${FP_CLI_DIR}/complex_key.yaml CONTENT "? [a, b]\n: 1\n")
+string(REPEAT "[" 300 fp_open)
+string(REPEAT "]" 300 fp_close)
+file(GENERATE OUTPUT ${FP_CLI_DIR}/deep.yaml CONTENT "queues: ${fp_open}${fp_close}\n")
+set(fp_bomb "a: &a [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n")
+set(fp_prev a)
+foreach(level IN ITEMS b c d e f g h i)
+    set(fp_bomb "${fp_bomb}${level}: &${level} [*${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}, *${fp_prev}]\n")
+    set(fp_prev ${level})
+endforeach()
+file(GENERATE OUTPUT ${FP_CLI_DIR}/alias_bomb.yaml CONTENT "${fp_bomb}")
+
+set(FP_CLI_EXPECT sh ${CMAKE_CURRENT_SOURCE_DIR}/cli_expect.sh)
+
+add_test(NAME flow_runtime_cli.yaml_complex_key
+    COMMAND ${FP_CLI_EXPECT} 1 "is not a scalar" -- $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/complex_key.yaml)
+add_test(NAME flow_runtime_cli.yaml_too_deep
+    COMMAND ${FP_CLI_EXPECT} 1 "nests deeper than 256" -- $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/deep.yaml)
+add_test(NAME flow_runtime_cli.yaml_alias_bomb
+    COMMAND ${FP_CLI_EXPECT} 1 "bytes of JSON" -- $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/alias_bomb.yaml)
+set_tests_properties(flow_runtime_cli.yaml_alias_bomb PROPERTIES TIMEOUT 300)
+
+# SIGTERM: a job cut short exits 143 (128 + SIGTERM); a streaming flow
+# drains and exits 0.
+add_test(NAME flow_runtime_cli.job_sigterm_exits_143
+    COMMAND ${FP_CLI_EXPECT} 143 "output may be incomplete" --signal TERM 2 --
+        $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/endless_job.yaml)
+add_test(NAME flow_runtime_cli.streaming_sigterm_exits_0
+    COMMAND ${FP_CLI_EXPECT} 0 "draining queued records" --signal TERM 2 --
+        $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/endless_streaming.yaml)
+
+# stdout closed before the runtime writes to it: with SIGPIPE ignored the
+# sink gets EPIPE and the job still exits 0 (instead of dying of SIGPIPE).
+add_test(NAME flow_runtime_cli.closed_stdout_is_not_fatal
+    COMMAND sh -c "(sleep 1; \"$0\" \"$1\"; echo \"flow_runtime rc=$?\" >&2) | true"
+        $<TARGET_FILE:flow_runtime> ${FP_CLI_DIR}/job.yaml)
+set_tests_properties(flow_runtime_cli.closed_stdout_is_not_fatal PROPERTIES
+    PASS_REGULAR_EXPRESSION "flow_runtime rc=0")
 
 add_test(NAME flow_runtime_cli.job_yaml COMMAND flow_runtime ${FP_CLI_DIR}/job.yaml)
 set_tests_properties(flow_runtime_cli.job_yaml PROPERTIES PASS_REGULAR_EXPRESSION "cli #2")

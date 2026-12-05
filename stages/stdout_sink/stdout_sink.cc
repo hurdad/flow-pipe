@@ -1,6 +1,8 @@
+#include <poll.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +16,27 @@ using namespace flowpipe;
 
 namespace {
 
+// Result of WriteLine(); the error kinds are reported differently.
+enum class WriteResult { kOk, kClosed, kError };
+
+// Waits until fd 1 can take more data. Used when stdout is a non-blocking
+// pipe or socket (inherited O_NONBLOCK) and the reader is slower than us:
+// dropping the rest of a line on EAGAIN would corrupt the output.
+bool WaitWritable() {
+  pollfd pfd{};
+  pfd.fd = STDOUT_FILENO;
+  pfd.events = POLLOUT;
+  for (;;) {
+    const int ready = ::poll(&pfd, 1, /*timeout_ms=*/-1);
+    if (ready > 0) {
+      return true;
+    }
+    if (ready < 0 && errno != EINTR) {
+      return false;
+    }
+  }
+}
+
 // Writes `data` followed by a newline to fd 1 with one writev() call.
 //
 // Not through the stdio `stdout` FILE: the runtime's spdlog console logger
@@ -24,7 +47,10 @@ namespace {
 // (threads > 1) write at once. The mutex only matters for a partial write
 // (a payload larger than a pipe can take at once), so that the remainder
 // of one line is not interleaved with another worker's.
-bool WriteLine(const uint8_t* data, size_t size) {
+//
+// EINTR and EAGAIN/EWOULDBLOCK are retried (the latter after poll()); EPIPE
+// (the reader went away; flow_runtime ignores SIGPIPE) reports kClosed.
+WriteResult WriteLine(const uint8_t* data, size_t size) {
   static std::mutex write_mutex;
   std::lock_guard<std::mutex> lock(write_mutex);
 
@@ -40,7 +66,13 @@ bool WriteLine(const uint8_t* data, size_t size) {
       if (errno == EINTR) {
         continue;
       }
-      return false;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (WaitWritable()) {
+          continue;
+        }
+        return WriteResult::kError;
+      }
+      return errno == EPIPE ? WriteResult::kClosed : WriteResult::kError;
     }
     auto remaining = static_cast<size_t>(written);
     while (iov_index < 2 && remaining >= iov[iov_index].iov_len) {
@@ -52,8 +84,12 @@ bool WriteLine(const uint8_t* data, size_t size) {
       iov[iov_index].iov_len -= remaining;
     }
   }
-  return true;
+  return WriteResult::kOk;
 }
+
+// Warn once per process about a closed stdout; every later payload would
+// fail the same way and would flood the log.
+std::atomic<bool> g_warned_closed{false};
 
 }  // namespace
 
@@ -86,11 +122,23 @@ class StdoutSink final : public ISinkStage {
     // ----------------------------------------------------------
     // Write payload bytes + newline to stdout
     // ----------------------------------------------------------
-    if (!WriteLine(payload.data(), payload.size)) {
-      FP_LOG_WARN("stdout_sink failed to write payload to stdout");
+    switch (WriteLine(payload.data(), payload.size)) {
+      case WriteResult::kOk:
+        break;
+      case WriteResult::kClosed:
+        if (!g_warned_closed.exchange(true)) {
+          FP_LOG_WARN("stdout_sink: stdout is closed (EPIPE); payloads are being dropped");
+        }
+        break;
+      case WriteResult::kError:
+        FP_LOG_WARN("stdout_sink failed to write payload to stdout");
+        break;
     }
   }
 };
+
+// Lets the runtime check that this plugin was built against compatible headers.
+FLOWPIPE_DECLARE_STAGE_ABI();
 
 extern "C" {
 

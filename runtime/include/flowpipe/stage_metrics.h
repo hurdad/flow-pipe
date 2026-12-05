@@ -45,6 +45,11 @@ class StageMetrics {
 
   // Called when a stage reports an error
   virtual void RecordStageError(const char* stage_name) noexcept;
+
+  // Called (in addition to RecordStageError) when a record is dropped
+  // because its schema_id does not match the queue's schema. The runtime
+  // counts these per stage to fail jobs that lost records. Default: no-op.
+  virtual void RecordSchemaDrop(const char* stage_name) noexcept;
 };
 
 }  // namespace flowpipe
