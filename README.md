@@ -1,5 +1,8 @@
 # flow-pipe
 
+[![CI](https://github.com/hurdad/flow-pipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hurdad/flow-pipe/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/hurdad/flow-pipe/branch/main/graph/badge.svg)](https://codecov.io/gh/hurdad/flow-pipe)
+
 **flow-pipe** is a Kubernetes-native pipeline runtime for **streaming** and **run-to-completion** data flows. It combines a high-performance **C++ data plane** with a **Go-based control plane** that deploys and manages flows declaratively on Kubernetes.
 
 flow-pipe is designed to be simple, predictable, and operationally boring.
