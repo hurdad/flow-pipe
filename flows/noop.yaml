@@ -1,3 +1,4 @@
+name: noop
 queues:
   - name: q1
     capacity: 128

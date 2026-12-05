@@ -1,3 +1,4 @@
+name: schema-registry
 queues:
   - name: trades
     capacity: 256

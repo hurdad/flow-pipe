@@ -50,5 +50,5 @@ func repoRoot(t *testing.T) string {
 		t.Fatal("resolve test file path")
 	}
 
-	return filepath.Clean(filepath.Join(filepath.Dir(filename), "..", "..", "..", ".."))
+	return filepath.Clean(filepath.Join(filepath.Dir(filename), "..", "..", ".."))
 }

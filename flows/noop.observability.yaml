@@ -1,3 +1,4 @@
+name: noop-observability
 queues:
   - name: q1
     capacity: 128

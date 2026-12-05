@@ -1,3 +1,4 @@
+name: simple-pipeline
 queues:
   - name: q1
     capacity: 256

@@ -35,3 +35,30 @@ func TestLoadFlowSpecInvalidYAML(t *testing.T) {
 		t.Fatal("expected error for invalid yaml")
 	}
 }
+
+func TestLoadFlowSpecMissingFile(t *testing.T) {
+	if _, err := LoadFlowSpec(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
+func TestLoadFlowSpecUnencodableValue(t *testing.T) {
+	// YAML accepts NaN, JSON cannot encode it.
+	path := filepath.Join(t.TempDir(), "flow.yaml")
+	if err := os.WriteFile(path, []byte("name: x\nweight: .nan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFlowSpec(path); err == nil {
+		t.Fatal("expected error for NaN value")
+	}
+}
+
+func TestLoadFlowSpecUnknownField(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "flow.yaml")
+	if err := os.WriteFile(path, []byte("name: x\nnot_a_field: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFlowSpec(path); err == nil {
+		t.Fatal("expected error for unknown field")
+	}
+}

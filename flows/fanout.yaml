@@ -1,3 +1,4 @@
+name: fanout
 queues:
   # source → transform_a, transform_b
   # 1 producer (source), 2 competing consumers (load-balanced)
