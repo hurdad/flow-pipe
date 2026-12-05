@@ -521,7 +521,7 @@
         "ATTRIBUTES_VERBOSE"
       ],
       "default": "ATTRIBUTES_UNSPECIFIED",
-      "title": "--------------------------------------------------------\nTrace attribute verbosity\n--------------------------------------------------------"
+      "description": "--------------------------------------------------------\nTrace attribute verbosity\n--------------------------------------------------------"
     },
     "TracingConfigTraceHint": {
       "type": "string",
@@ -532,7 +532,7 @@
         "TRACE_HINT_NEVER"
       ],
       "default": "TRACE_HINT_UNSPECIFIED",
-      "title": "--------------------------------------------------------\nTracing sampling intent\n--------------------------------------------------------"
+      "description": "--------------------------------------------------------\nTracing sampling intent\n--------------------------------------------------------"
     },
     "TracingConfigTraceProcessorType": {
       "type": "string",
@@ -542,7 +542,7 @@
         "TRACE_PROCESSOR_BATCH"
       ],
       "default": "TRACE_PROCESSOR_UNSPECIFIED",
-      "title": "--------------------------------------------------------\nTrace processing strategy\n--------------------------------------------------------"
+      "description": "--------------------------------------------------------\nTrace processing strategy\n--------------------------------------------------------"
     },
     "protobufAny": {
       "type": "object",
@@ -551,7 +551,7 @@
           "type": "string"
         }
       },
-      "additionalProperties": {}
+      "additionalProperties": true
     },
     "protobufNullValue": {
       "type": "string",
