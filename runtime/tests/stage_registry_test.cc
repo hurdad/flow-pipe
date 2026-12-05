@@ -120,6 +120,33 @@ IStage* CreateRejectingStage() {
   return new RejectingConfigStage(false);
 }
 
+// configure() that throws, as a buggy plugin might.
+class ThrowingConfigStage : public ConfigurableStage, public IStage {
+ public:
+  explicit ThrowingConfigStage(bool std_exception) : std_exception_(std_exception) {}
+
+  bool configure(const google::protobuf::Struct&) override {
+    if (std_exception_) {
+      throw std::invalid_argument("bad config value");
+    }
+    throw 42;  // NOLINT: deliberately not a std::exception
+  }
+
+  std::string name() const override {
+    return "throwing";
+  }
+
+ private:
+  bool std_exception_;
+};
+
+IStage* CreateThrowingStdStage() {
+  return new ThrowingConfigStage(true);
+}
+IStage* CreateThrowingUnknownStage() {
+  return new ThrowingConfigStage(false);
+}
+
 struct DestroyCounter {
   void operator()(IStage* stage) {
     ++count;
@@ -190,6 +217,36 @@ TEST(StageRegistryTest, RejectsConfigurationAndDestroysInstance) {
   EXPECT_EQ(destroy_counter.count, 1);
   EXPECT_EQ(stats->unload_calls, 1);
 
+  g_destroy_counter = nullptr;
+}
+
+// No Struct is built here (nullptr config): this test must also run under
+// TSan, where the system protobuf's Map code is not instrumented.
+TEST(StageRegistryTest, ThrowingConfigureDestroysInstanceAndAddsContext) {
+  DestroyCounter destroy_counter;
+  g_destroy_counter = &destroy_counter;
+
+  for (const auto create : {&CreateThrowingStdStage, &CreateThrowingUnknownStage}) {
+    auto loader = std::make_unique<RecordingLoader>();
+    loader->loaded_plugin.create = create;
+    loader->loaded_plugin.destroy = &DestroyStageThunk;
+
+    StageRegistry registry(std::move(loader));
+    try {
+      registry.create_stage("libstage_throwing.so", nullptr);
+      ADD_FAILURE() << "expected create_stage to throw";
+    } catch (const std::runtime_error& ex) {
+      const std::string what = ex.what();
+      EXPECT_NE(what.find("configure() threw"), std::string::npos) << what;
+      EXPECT_NE(what.find("libstage_throwing.so"), std::string::npos) << what;
+      if (create == &CreateThrowingStdStage) {
+        EXPECT_NE(what.find("bad config value"), std::string::npos) << what;
+      }
+    }
+  }
+
+  // Each half-built stage was destroyed exactly once, before shutdown.
+  EXPECT_EQ(destroy_counter.count, 2);
   g_destroy_counter = nullptr;
 }
 

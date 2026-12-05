@@ -25,6 +25,10 @@ target_compile_features(stage_stdout_sink
         PRIVATE cxx_std_20
 )
 
+if(COMMAND flowpipe_harden)
+    flowpipe_harden(stage_stdout_sink)
+endif()
+
 install(TARGETS stage_stdout_sink
         LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/plugins
 )

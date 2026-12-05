@@ -2,15 +2,25 @@
 
 #include <google/protobuf/struct.pb.h>
 #include <gtest/gtest.h>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #include "flowpipe/observability/local_logging.h"
+#include "flowpipe/stage.h"
+#include "flowpipe/stage_factory.h"
 #include "flowpipe/v1/flow.pb.h"
 
 // Absolute paths to the built stage plugins, injected by CMake.
@@ -88,7 +98,38 @@ class RuntimeTest : public ::testing::Test {
     Runtime runtime;
     return runtime.run(spec);
   }
+
+  // Runs the flow expecting std::runtime_error; returns its message.
+  static std::string RunError(const FlowSpec& spec) {
+    try {
+      Run(spec);
+    } catch (const std::runtime_error& ex) {
+      return ex.what();
+    }
+    ADD_FAILURE() << "expected std::runtime_error";
+    return {};
+  }
 };
+
+// Sets an environment variable for the lifetime of the object.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    setenv(name, value, /*overwrite=*/1);
+  }
+  ~ScopedEnv() {
+    unsetenv(name_);
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  const char* name_;
+};
+
+#define EXPECT_CONTAINS(haystack, needle)                          \
+  EXPECT_NE(std::string(haystack).find(needle), std::string::npos) \
+      << "\"" << (haystack) << "\" does not contain \"" << (needle) << "\""
 
 // ------------------------------------------------------------------
 // Successful runs
@@ -104,10 +145,15 @@ TEST_F(RuntimeTest, JobPipelineRunsToCompletion) {
 
 TEST_F(RuntimeTest, MultiThreadedTransformAndSink) {
   FlowSpec spec = PipelineSpec(20, /*transform_threads=*/3);
-  spec.mutable_stages(2)->set_threads(2);
+  spec.mutable_stages(2)->set_threads(4);
   testing::internal::CaptureStdout();
   EXPECT_EQ(Run(spec), 0);
-  testing::internal::GetCapturedStdout();
+  const std::string out = testing::internal::GetCapturedStdout();
+  // Every payload arrives once, whole, on its own line, even with four sink
+  // workers and the runtime's logger all writing to stdout concurrently.
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_CONTAINS(out, "\nhello #" + std::to_string(i) + "\n");
+  }
 }
 
 TEST_F(RuntimeTest, DefaultSourceMessageAndSchemaQueues) {
@@ -228,25 +274,173 @@ TEST_F(RuntimeTest, RejectsInvalidStageConfig) {
 TEST_F(RuntimeTest, RejectsUnknownQueueReference) {
   FlowSpec spec = PipelineSpec(1);
   spec.mutable_stages(1)->set_input_queue("missing");
-  EXPECT_ANY_THROW(Run(spec));
+  const std::string err = RunError(spec);
+  EXPECT_CONTAINS(err, "stage 'xf'");
+  EXPECT_CONTAINS(err, "unknown input queue 'missing'");
+}
+
+TEST_F(RuntimeTest, RejectsUnknownOutputQueue) {
+  FlowSpec spec = PipelineSpec(1);
+  spec.mutable_stages(0)->set_output_queue("nope");
+  const std::string err = RunError(spec);
+  EXPECT_CONTAINS(err, "stage 'src'");
+  EXPECT_CONTAINS(err, "unknown output queue 'nope'");
+}
+
+TEST_F(RuntimeTest, RejectsDuplicateStageName) {
+  FlowSpec spec = PipelineSpec(1);
+  spec.mutable_stages(2)->set_name("xf");
+  EXPECT_CONTAINS(RunError(spec), "duplicate stage name: xf");
+}
+
+TEST_F(RuntimeTest, RejectsStageReadingAndWritingSameQueue) {
+  FlowSpec spec = PipelineSpec(1);
+  spec.mutable_stages(1)->set_output_queue("q1");
+  EXPECT_CONTAINS(RunError(spec), "uses queue 'q1' as both input and output");
+}
+
+TEST_F(RuntimeTest, RejectsQueueWithoutConsumer) {
+  // In job mode the source would block on a full q1 forever.
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1");
+  AddStage(spec, "src", FP_NOOP_SOURCE_PLUGIN, "", "q1");
+  EXPECT_CONTAINS(RunError(spec), "queue has producers but no consumer: q1");
+}
+
+TEST_F(RuntimeTest, RejectsQueueWithoutProducer) {
+  // Nothing would ever close q1, so the sink would wait forever.
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1");
+  AddStage(spec, "sink", FP_STDOUT_SINK_PLUGIN, "q1", "");
+  EXPECT_CONTAINS(RunError(spec), "queue has consumers but no producer: q1");
+}
+
+TEST_F(RuntimeTest, RejectsCyclicFlow) {
+  // src -> q1 -> a -> q2 -> b -> q1: q1 can only close once b exits, which
+  // needs q2 closed, which needs a to exit, which needs q1 closed.
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1");
+  AddQueue(spec, "q2");
+  AddStage(spec, "src", FP_NOOP_SOURCE_PLUGIN, "", "q1");
+  AddStage(spec, "a", FP_NOOP_TRANSFORM_PLUGIN, "q1", "q2");
+  AddStage(spec, "b", FP_NOOP_TRANSFORM_PLUGIN, "q2", "q1");
+  EXPECT_CONTAINS(RunError(spec), "flow contains a cycle through queue");
+}
+
+TEST_F(RuntimeTest, AcceptsDiamondShapedFlow) {
+  // Two transforms read q1 and both write q2: shared queues, no cycle.
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1");
+  AddQueue(spec, "q2");
+  auto* src = AddStage(spec, "src", FP_NOOP_SOURCE_PLUGIN, "", "q1");
+  SetNumber(src, "max_messages", 4);
+  AddStage(spec, "a", FP_NOOP_TRANSFORM_PLUGIN, "q1", "q2");
+  AddStage(spec, "b", FP_NOOP_TRANSFORM_PLUGIN, "q1", "q2");
+  AddStage(spec, "sink", FP_STDOUT_SINK_PLUGIN, "q2", "");
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(Run(spec), 0);
+  testing::internal::GetCapturedStdout();
 }
 
 TEST_F(RuntimeTest, RejectsSourceWithInput) {
+  // src2 -> q3 -> src: valid wiring, but src is a source and may not read.
   FlowSpec spec = PipelineSpec(1);
-  spec.mutable_stages(0)->set_input_queue("q2");
-  EXPECT_THROW(Run(spec), std::runtime_error);
+  AddQueue(spec, "q3");
+  AddStage(spec, "src2", FP_NOOP_SOURCE_PLUGIN, "", "q3");
+  spec.mutable_stages(0)->set_input_queue("q3");
+  EXPECT_CONTAINS(RunError(spec), "invalid source stage wiring: src");
 }
 
 TEST_F(RuntimeTest, RejectsTransformWithoutOutput) {
-  FlowSpec spec = PipelineSpec(1);
-  spec.mutable_stages(1)->clear_output_queue();
-  EXPECT_THROW(Run(spec), std::runtime_error);
+  // src -> q1 -> xf (no output)
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1");
+  AddStage(spec, "src", FP_NOOP_SOURCE_PLUGIN, "", "q1");
+  AddStage(spec, "xf", FP_NOOP_TRANSFORM_PLUGIN, "q1", "");
+  EXPECT_CONTAINS(RunError(spec), "invalid transform stage wiring: xf");
 }
 
 TEST_F(RuntimeTest, RejectsSinkWithOutput) {
+  // ... -> q2 -> sink -> q3 -> sink2: valid wiring, but sink may not write.
   FlowSpec spec = PipelineSpec(1);
-  spec.mutable_stages(2)->set_output_queue("q1");
-  EXPECT_THROW(Run(spec), std::runtime_error);
+  AddQueue(spec, "q3");
+  spec.mutable_stages(2)->set_output_queue("q3");
+  AddStage(spec, "sink2", FP_STDOUT_SINK_PLUGIN, "q3", "");
+  EXPECT_CONTAINS(RunError(spec), "invalid sink stage wiring: sink");
+}
+
+// ------------------------------------------------------------------
+// Resource limits
+// ------------------------------------------------------------------
+
+TEST_F(RuntimeTest, RejectsTooManyThreads) {
+  FlowSpec spec = PipelineSpec(1);
+  spec.mutable_stages(1)->set_threads(1025);
+  EXPECT_CONTAINS(RunError(spec), "stage threads exceed maximum (1024): xf");
+}
+
+TEST_F(RuntimeTest, RejectsTooLargeQueueCapacity) {
+  FlowSpec spec = JobSpec();
+  AddQueue(spec, "q1", (1u << 24) + 1);
+  EXPECT_CONTAINS(RunError(spec), "queue capacity exceeds maximum (16777216): q1");
+}
+
+TEST_F(RuntimeTest, LimitsCanBeLoweredFromEnvironment) {
+  {
+    ScopedEnv env("FLOWPIPE_MAX_STAGE_THREADS", "2");
+    FlowSpec spec = PipelineSpec(1, /*transform_threads=*/3);
+    EXPECT_CONTAINS(RunError(spec), "stage threads exceed maximum (2): xf");
+  }
+  {
+    ScopedEnv env("FLOWPIPE_MAX_QUEUE_CAPACITY", "8");
+    FlowSpec spec = PipelineSpec(1);  // queues have capacity 16
+    EXPECT_CONTAINS(RunError(spec), "queue capacity exceeds maximum (8): q1");
+  }
+}
+
+TEST_F(RuntimeTest, InvalidLimitEnvironmentFallsBackToDefaults) {
+  for (const char* bad : {"", "abc", "0", "-5", "12x", "99999999999999999999999"}) {
+    ScopedEnv threads("FLOWPIPE_MAX_STAGE_THREADS", bad);
+    ScopedEnv capacity("FLOWPIPE_MAX_QUEUE_CAPACITY", bad);
+    testing::internal::CaptureStdout();
+    EXPECT_EQ(Run(PipelineSpec(1, /*transform_threads=*/2)), 0) << bad;
+    testing::internal::GetCapturedStdout();
+  }
+}
+
+// ------------------------------------------------------------------
+// Streaming mode / signal handling
+// ------------------------------------------------------------------
+
+TEST_F(RuntimeTest, StreamingFlowFailsWhenAllWorkersExit) {
+  // A streaming flow whose source runs dry used to wait for a signal forever.
+  FlowSpec spec = PipelineSpec(3);
+  spec.mutable_execution()->set_mode(flowpipe::v1::EXECUTION_MODE_STREAMING);
+  testing::internal::CaptureStdout();
+  auto result = std::async(std::launch::async, [&spec] { return Run(spec); });
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  EXPECT_NE(result.get(), 0);
+  const std::string out = testing::internal::GetCapturedStdout();
+  // The data still made it through before the runtime gave up.
+  EXPECT_CONTAINS(out, "hello #2");
+}
+
+TEST_F(RuntimeTest, RunRestoresSignalDisposition) {
+  struct sigaction before{};
+  ASSERT_EQ(sigaction(SIGTERM, nullptr, &before), 0);
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(Run(PipelineSpec(1)), 0);
+  testing::internal::GetCapturedStdout();
+  struct sigaction after{};
+  ASSERT_EQ(sigaction(SIGTERM, nullptr, &after), 0);
+  EXPECT_EQ(after.sa_handler, before.sa_handler);
+
+  // Also on the error path.
+  FlowSpec bad = PipelineSpec(1);
+  bad.mutable_stages(0)->set_plugin("/nonexistent/libstage_missing.so");
+  EXPECT_THROW(Run(bad), std::runtime_error);
+  ASSERT_EQ(sigaction(SIGTERM, nullptr, &after), 0);
+  EXPECT_EQ(after.sa_handler, before.sa_handler);
 }
 
 TEST_F(RuntimeTest, RejectsInvalidCpuPinning) {
@@ -276,6 +470,199 @@ TEST_F(RuntimeTest, DefaultPluginNameUsesStageType) {
   spec.mutable_stages(0)->clear_plugin();
   spec.mutable_stages(0)->set_type("does_not_exist");
   EXPECT_THROW(Run(spec), std::runtime_error);
+}
+
+// ------------------------------------------------------------------
+// Job completion race (regression)
+// ------------------------------------------------------------------
+//
+// The runtime used to count a worker as active only when its thread was
+// spawned, and the worker that brought the count to zero requested stop. A
+// source that finished before the next stage's threads were spawned did
+// exactly that, and the late transform/sink threads then saw stop already
+// requested, exited without reading their input queue, and run() still
+// returned 0: every message was silently dropped.
+//
+// These tests use in-process fake stages (no protobuf Struct config, so they
+// can also run under TSan) and slow the main thread down right before each
+// late stage is wired, via a log sink that sleeps on the runtime's
+// "initializing stage" message. That point is outside the registry lock the
+// source worker needs to finish, so with the old counting the source always
+// drained, exited and requested stop first.
+
+constexpr int kBurstMessages = 2000;
+
+class BurstSource : public ISourceStage {
+ public:
+  std::string name() const override {
+    return "burst_source";
+  }
+  bool produce(StageContext&, Payload& out) override {
+    if (produced_ >= kBurstMessages) {
+      return false;
+    }
+    ++produced_;
+    out = Payload{};
+    return true;
+  }
+
+ private:
+  int produced_ = 0;
+};
+
+class PassThroughTransform : public ITransformStage {
+ public:
+  std::string name() const override {
+    return "pass_through";
+  }
+  void process(StageContext&, const Payload& input, Payload& output) override {
+    output = input;
+  }
+};
+
+std::atomic<int> g_sink_consumed{0};
+
+class CountingSink : public ISinkStage {
+ public:
+  std::string name() const override {
+    return "counting_sink";
+  }
+  void consume(StageContext&, const Payload&) override {
+    g_sink_consumed.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+class ThrowingSink : public ISinkStage {
+ public:
+  std::string name() const override {
+    return "throwing_sink";
+  }
+  void consume(StageContext&, const Payload&) override {
+    throw std::runtime_error("sink failure");
+  }
+};
+
+template <typename T>
+IStage* CreateFake() {
+  return new T();
+}
+void DestroyFake(IStage* stage) {
+  delete stage;
+}
+
+// Resolves "source", "transform" and "sink" to the fake stages above.
+class FakeStageLoader : public StageLoader {
+ public:
+  LoadedPlugin load(const std::string& plugin_name) override {
+    LoadedPlugin plugin{
+        .handle = reinterpret_cast<void*>(0x1),
+        .create = nullptr,
+        .destroy = &DestroyFake,
+        .path = plugin_name,
+    };
+    if (plugin_name == "source") {
+      plugin.create = &CreateFake<BurstSource>;
+    } else if (plugin_name == "transform") {
+      plugin.create = &CreateFake<PassThroughTransform>;
+    } else if (plugin_name == "sink") {
+      plugin.create = &CreateFake<CountingSink>;
+    } else if (plugin_name == "throwing_sink") {
+      plugin.create = &CreateFake<ThrowingSink>;
+    } else {
+      throw std::runtime_error("unknown fake plugin: " + plugin_name);
+    }
+    return plugin;
+  }
+  void unload(LoadedPlugin& plugin) override {
+    plugin.handle = nullptr;
+  }
+};
+
+// Sleeps whenever the runtime logs that it is about to wire a "late_*" stage.
+class DelayingSink : public spdlog::sinks::base_sink<std::mutex> {
+ protected:
+  void sink_it_(const spdlog::details::log_msg& msg) override {
+    const std::string_view text(msg.payload.data(), msg.payload.size());
+    if (text.find("initializing stage 'late_") != std::string_view::npos) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  void flush_() override {}
+};
+
+class RuntimeJobDrainTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto logger =
+        std::make_shared<spdlog::logger>("flowpipe-delay", std::make_shared<DelayingSink>());
+    // Info, not debug: workers only log at debug, so they never contend for
+    // the (sleeping) sink.
+    logger->set_level(spdlog::level::info);
+    spdlog::set_default_logger(logger);
+    g_sink_consumed.store(0);
+  }
+  void TearDown() override {
+    observability::InitLocalLogging(/*debug=*/false);
+  }
+
+  static FlowSpec Spec(bool with_transform, uint32_t consumer_threads) {
+    FlowSpec spec;
+    spec.set_name("drain");
+    spec.mutable_execution()->set_mode(flowpipe::v1::EXECUTION_MODE_JOB);
+    for (const char* name : {"q1", "q2"}) {
+      auto* q = spec.add_queues();
+      q->set_name(name);
+      // Large enough that the source never blocks: it finishes long before
+      // the late stages exist.
+      q->set_capacity(2 * kBurstMessages);
+    }
+    auto add = [&spec](const std::string& name, const std::string& plugin, const std::string& in,
+                       const std::string& out, uint32_t threads) {
+      auto* s = spec.add_stages();
+      s->set_name(name);
+      s->set_type(plugin);
+      s->set_plugin(plugin);
+      s->set_threads(threads);
+      if (!in.empty()) {
+        s->set_input_queue(in);
+      }
+      if (!out.empty()) {
+        s->set_output_queue(out);
+      }
+    };
+    add("src", "source", "", "q1", 1);
+    if (with_transform) {
+      add("late_transform", "transform", "q1", "q2", consumer_threads);
+      add("late_sink", "sink", "q2", "", consumer_threads);
+    } else {
+      add("late_sink", "sink", "q1", "", consumer_threads);
+    }
+    return spec;
+  }
+
+  static int Run(const FlowSpec& spec) {
+    Runtime runtime(std::make_unique<FakeStageLoader>());
+    return runtime.run(spec);
+  }
+};
+
+TEST_F(RuntimeJobDrainTest, LateSinkDrainsQueueBeforeJobCompletes) {
+  EXPECT_EQ(Run(Spec(/*with_transform=*/false, /*consumer_threads=*/1)), 0);
+  EXPECT_EQ(g_sink_consumed.load(), kBurstMessages);
+}
+
+TEST_F(RuntimeJobDrainTest, LateTransformAndSinkDrainBeforeJobCompletes) {
+  EXPECT_EQ(Run(Spec(/*with_transform=*/true, /*consumer_threads=*/2)), 0);
+  EXPECT_EQ(g_sink_consumed.load(), kBurstMessages);
+}
+
+// A stage that throws stops the flow; run() must report that as a failure
+// instead of a clean exit, or a broken job looks successful.
+TEST_F(RuntimeJobDrainTest, ThrowingStageMakesRunFail) {
+  FlowSpec spec = Spec(/*with_transform=*/false, /*consumer_threads=*/1);
+  spec.mutable_stages(1)->set_plugin("throwing_sink");
+  EXPECT_EQ(Run(spec), 1);
+  EXPECT_EQ(g_sink_consumed.load(), 0);
 }
 
 }  // namespace

@@ -20,8 +20,9 @@
  *   - null
  *
  * NOTE:
- *   YAML boolean words (true/false/yes/no/on/off) are emitted as JSON
- *   true/false — protobuf JSON rejects quoted booleans for bool fields.
+ *   Plain (unquoted) YAML boolean words (true/false/yes/no/on/off) are
+ *   emitted as JSON true/false — protobuf JSON rejects quoted booleans for
+ *   bool fields. Quoted scalars ("on", 'yes') always stay strings.
  *   All other scalars are emitted as strings; protobuf JSON accepts
  *   quoted integers/floats for numeric fields.
  */
@@ -94,7 +95,16 @@ inline void yaml_seq_to_json(const YAML::Node& node, std::ostream& out) {
 inline void yaml_scalar_to_json(const YAML::Node& node, std::ostream& out) {
   const std::string val = node.as<std::string>();
 
-  // Emit YAML boolean words as bare JSON true/false.
+  // yaml-cpp tags plain (unquoted) scalars "?" and quoted ones "!". Only a
+  // plain scalar (or one explicitly tagged !!bool) can be a YAML boolean:
+  // `key: "on"` is the string "on".
+  const std::string& tag = node.Tag();
+  if (tag != "?" && tag != "tag:yaml.org,2002:bool") {
+    json_escape_string(val, out);
+    return;
+  }
+
+  // Emit plain YAML boolean words as bare JSON true/false.
   // Protobuf JSON does not accept quoted booleans for bool fields.
   if (val == "true" || val == "True" || val == "TRUE" || val == "yes" || val == "Yes" ||
       val == "YES" || val == "on" || val == "On" || val == "ON") {

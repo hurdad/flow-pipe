@@ -1,5 +1,6 @@
 #include "flowpipe/stage_registry.h"
 
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -37,7 +38,23 @@ IStage* StageRegistry::create_stage(const std::string& plugin_name,
     google::protobuf::Struct empty;
     const auto& cfg = config ? *config : empty;
 
-    if (!configurable->configure(cfg)) {
+    // configure() is plugin code: if it throws, destroy the half-built stage
+    // here (it is not in instances_ yet, so nothing else would) and report
+    // which plugin failed instead of letting a bare exception escape.
+    bool accepted = false;
+    try {
+      accepted = configurable->configure(cfg);
+    } catch (const std::exception& ex) {
+      it->second.destroy(stage);
+      throw std::runtime_error("stage configure() threw for plugin " + plugin_name + ": " +
+                               ex.what());
+    } catch (...) {
+      it->second.destroy(stage);
+      throw std::runtime_error("stage configure() threw unknown exception for plugin " +
+                               plugin_name);
+    }
+
+    if (!accepted) {
       it->second.destroy(stage);
       throw std::runtime_error("stage rejected configuration: " + plugin_name);
     }

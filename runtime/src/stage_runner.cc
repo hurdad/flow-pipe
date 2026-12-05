@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstring>
+#include <exception>
+#include <string>
 
 #include "flowpipe/observability/logging_runtime.h"
 
@@ -23,6 +25,22 @@ static inline uint64_t now_ns() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+// IStage::name() is plugin code and may throw. The runners call it before
+// their own try/catch around produce()/process()/consume(), on a worker
+// thread, where an escaping exception would std::terminate the process.
+// Fall back to a placeholder so the stage still runs (and its later
+// failures are still logged) under a recognisable name.
+static std::string SafeStageName(const IStage* stage, const char* kind) {
+  try {
+    return stage->name();
+  } catch (const std::exception& ex) {
+    FP_LOG_ERROR_FMT("{} stage name() threw exception: {}", kind, ex.what());
+  } catch (...) {
+    FP_LOG_ERROR_FMT("{} stage name() threw unknown exception", kind);
+  }
+  return std::string("<unnamed ") + kind + " stage>";
 }
 
 static inline bool ValidateInputSchema(const QueueRuntime& queue, const Payload& payload,
@@ -121,9 +139,11 @@ static inline void WriteSpanToPayload(const opentelemetry::trace::SpanContext& c
 // ------------------------------------------------------------
 // Source stage runner
 // ------------------------------------------------------------
-void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output,
+bool RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output,
                     StageMetrics* metrics) {
-  const std::string stage_name = stage->name();
+  const std::string stage_name = SafeStageName(stage, "source");
+  // Set when the plugin throws, so Runtime::run can report the failure.
+  bool failed = false;
   FP_LOG_DEBUG_FMT("source stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -138,6 +158,7 @@ void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
       break;
     } catch (...) {
@@ -145,6 +166,7 @@ void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
       break;
     }
@@ -199,14 +221,17 @@ void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
   }
 
   FP_LOG_DEBUG_FMT("source stage '{}' runner exiting", stage_name);
+  return failed;
 }
 
 // ------------------------------------------------------------
 // Transform stage runner
 // ------------------------------------------------------------
-void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& input,
+bool RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& input,
                        QueueRuntime& output, StageMetrics* metrics) {
-  const std::string stage_name = stage->name();
+  const std::string stage_name = SafeStageName(stage, "transform");
+  // Set when the plugin throws, so Runtime::run can report the failure.
+  bool failed = false;
   FP_LOG_DEBUG_FMT("transform stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -262,6 +287,7 @@ void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
       input.queue->close();  // wake peer workers blocked on pop()
 #if FLOWPIPE_ENABLE_OTEL
@@ -275,6 +301,7 @@ void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
       input.queue->close();  // wake peer workers blocked on pop()
 #if FLOWPIPE_ENABLE_OTEL
@@ -316,14 +343,17 @@ void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
   }
 
   FP_LOG_DEBUG_FMT("transform stage '{}' runner exiting", stage_name);
+  return failed;
 }
 
 // ------------------------------------------------------------
 // Sink stage runner
 // ------------------------------------------------------------
-void RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
+bool RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
                   StageMetrics* metrics) {
-  const std::string stage_name = stage->name();
+  const std::string stage_name = SafeStageName(stage, "sink");
+  // Set when the plugin throws, so Runtime::run can report the failure.
+  bool failed = false;
   FP_LOG_DEBUG_FMT("sink stage '{}' runner started", stage_name);
 
   while (!ctx.stop.stop_requested()) {
@@ -376,6 +406,7 @@ void RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
 #if FLOWPIPE_ENABLE_OTEL
       if (span) {
@@ -388,6 +419,7 @@ void RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
       if (metrics) {
         metrics->RecordStageError(stage_name.c_str());
       }
+      failed = true;
       ctx.request_stop();
 #if FLOWPIPE_ENABLE_OTEL
       if (span) {
@@ -410,6 +442,7 @@ void RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input,
   }
 
   FP_LOG_DEBUG_FMT("sink stage '{}' runner exiting", stage_name);
+  return failed;
 }
 
 }  // namespace flowpipe

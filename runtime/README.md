@@ -36,3 +36,15 @@ cmake --build cmake-build --target flow_runtime
 ```
 
 This replaces `make configure` for that build configuration.
+
+## Flow validation and limits
+
+Before loading any plugin, `flow_runtime` rejects a flow with duplicate stage names, a stage that references an unknown queue or reads and writes the same queue, a queue that has producers but no consumer (or the reverse), or a cycle between queues.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `FLOWPIPE_MAX_STAGE_THREADS` | `1024` | Maximum `threads` per stage. |
+| `FLOWPIPE_MAX_QUEUE_CAPACITY` | `16777216` | Maximum queue `capacity`. |
+| `FLOWPIPE_ALLOW_ABSOLUTE_PLUGIN_PATHS` | allowed | Set to `0`/`false`/`no`/`off` to only load plugins from the plugin directory. Plugin names with `..` components are always rejected. |
+
+A job flow exits 0 once every stage worker has finished and every queue has drained. A streaming flow runs until SIGINT/SIGTERM; if all its workers exit on their own first, the runtime logs an error and exits non-zero. A second SIGINT/SIGTERM during shutdown terminates the process immediately.

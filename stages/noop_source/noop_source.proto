@@ -20,5 +20,8 @@ message NoopSourceConfig {
 
   // Optional maximum number of messages to emit.
   // 0 = unlimited (default).
+  // The limit applies to each worker thread separately: every thread runs
+  // its own noop_source instance with its own counter, so a stage with
+  // threads: N emits up to N * max_messages payloads in total.
   uint64 max_messages = 3;
 }

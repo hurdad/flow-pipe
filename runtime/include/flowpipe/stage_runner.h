@@ -17,7 +17,9 @@ namespace flowpipe {
  *  - modify stage behavior
  *  - expose metrics to plugins
  */
-void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output,
+// Each runner returns true if the stage threw (the error is logged and a
+// global stop requested), false when it finished normally.
+bool RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output,
                     StageMetrics* metrics);
 
 /**
@@ -30,7 +32,7 @@ void RunSourceStage(ISourceStage* stage, StageContext& ctx, QueueRuntime& output
  *
  * Stage remains unaware of metrics and timing.
  */
-void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& input,
+bool RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& input,
                        QueueRuntime& output, StageMetrics* metrics);
 
 /**
@@ -41,6 +43,6 @@ void RunTransformStage(ITransformStage* stage, StageContext& ctx, QueueRuntime& 
  *  - queue latency metrics
  *  - stage execution latency
  */
-void RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input, StageMetrics* metrics);
+bool RunSinkStage(ISinkStage* stage, StageContext& ctx, QueueRuntime& input, StageMetrics* metrics);
 
 }  // namespace flowpipe

@@ -1,12 +1,61 @@
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+#include "flowpipe/observability/logging.h"
 #include "flowpipe/plugin.h"
 #include "flowpipe/stage.h"
 
-// Logging (plugin-safe)
-#include <cstdio>
-
-#include "flowpipe/observability/logging.h"
-
 using namespace flowpipe;
+
+namespace {
+
+// Writes `data` followed by a newline to fd 1 with one writev() call.
+//
+// Not through the stdio `stdout` FILE: the runtime's spdlog console logger
+// also writes there, and distro spdlog builds use fwrite_unlocked() under a
+// mutex of their own, so a concurrent locked fwrite() from this sink can
+// corrupt the FILE buffer and drop log lines and payloads. A single writev()
+// also keeps payload and newline together when several sink workers
+// (threads > 1) write at once. The mutex only matters for a partial write
+// (a payload larger than a pipe can take at once), so that the remainder
+// of one line is not interleaved with another worker's.
+bool WriteLine(const uint8_t* data, size_t size) {
+  static std::mutex write_mutex;
+  std::lock_guard<std::mutex> lock(write_mutex);
+
+  static const char kNewline = '\n';
+  iovec iov[2] = {
+      {const_cast<uint8_t*>(data), size},
+      {const_cast<char*>(&kNewline), 1},
+  };
+  int iov_index = 0;
+  while (iov_index < 2) {
+    const ssize_t written = ::writev(STDOUT_FILENO, &iov[iov_index], 2 - iov_index);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    auto remaining = static_cast<size_t>(written);
+    while (iov_index < 2 && remaining >= iov[iov_index].iov_len) {
+      remaining -= iov[iov_index].iov_len;
+      ++iov_index;
+    }
+    if (iov_index < 2) {
+      iov[iov_index].iov_base = static_cast<char*>(iov[iov_index].iov_base) + remaining;
+      iov[iov_index].iov_len -= remaining;
+    }
+  }
+  return true;
+}
+
+}  // namespace
 
 class StdoutSink final : public ISinkStage {
  public:
@@ -35,11 +84,9 @@ class StdoutSink final : public ISinkStage {
     }
 
     // ----------------------------------------------------------
-    // Write payload bytes to stdout
+    // Write payload bytes + newline to stdout
     // ----------------------------------------------------------
-    const bool ok = std::fwrite(payload.data(), 1, payload.size, stdout) == payload.size &&
-                    std::fputc('\n', stdout) != EOF && std::fflush(stdout) == 0;
-    if (!ok) {
+    if (!WriteLine(payload.data(), payload.size)) {
       FP_LOG_WARN("stdout_sink failed to write payload to stdout");
     }
   }

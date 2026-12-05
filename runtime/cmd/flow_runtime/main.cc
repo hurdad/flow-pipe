@@ -1,6 +1,7 @@
 #include <google/protobuf/util/json_util.h>
 #include <yaml-cpp/yaml.h>
 
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -144,8 +145,17 @@ int main(int argc, char** argv) {
   // ----------------------------------------------------------
   FP_LOG_DEBUG("starting runtime execution");
 
-  flowpipe::Runtime runtime;
-  int result = runtime.run(flow);
+  int result = 1;
+  try {
+    flowpipe::Runtime runtime;
+    result = runtime.run(flow);
+  } catch (const std::exception& e) {
+    // Invalid flows (wiring, limits, plugins) are reported by throwing;
+    // exit cleanly with an error instead of terminating.
+    FP_LOG_ERROR_FMT("runtime failed: {}", e.what());
+  } catch (...) {
+    FP_LOG_ERROR("runtime failed with an unknown exception");
+  }
 
   FP_LOG_DEBUG_FMT("runtime execution complete (exit_code={})", result);
 

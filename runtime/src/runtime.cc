@@ -1,8 +1,13 @@
 #include "flowpipe/runtime.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <optional>
 #ifdef __linux__
 #include <pthread.h>
@@ -14,6 +19,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "flowpipe/bounded_queue.h"
@@ -178,9 +184,195 @@ void ApplyCpuPinning(const std::string& stage_name, uint32_t worker_index,
 #endif
 }
 
+// ------------------------------------------------------------
+// Resource limits
+// ------------------------------------------------------------
+// A flow spec comes from the control plane (or a user's YAML) and is not
+// trusted to be sane: each stage thread is a real OS thread and a queue's
+// capacity bounds how many payloads it may buffer. These caps keep a typo
+// (threads: 100000) from exhausting the node. Both can be raised per process
+// with the environment variables below.
+constexpr uint64_t kDefaultMaxStageThreads = 1024;
+constexpr uint64_t kDefaultMaxQueueCapacity = uint64_t{1} << 24;  // 16M payloads
+constexpr const char* kMaxStageThreadsEnv = "FLOWPIPE_MAX_STAGE_THREADS";
+constexpr const char* kMaxQueueCapacityEnv = "FLOWPIPE_MAX_QUEUE_CAPACITY";
+
+// Reads a positive integer limit from the environment, falling back to
+// `fallback` (with a warning) when the variable is set but not a valid
+// positive decimal number. Read on every run() so tests can override it.
+uint64_t LimitFromEnv(const char* env_name, uint64_t fallback) {
+  const char* raw = std::getenv(env_name);
+  if (raw == nullptr || *raw == '\0') {
+    return fallback;
+  }
+
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long value = std::strtoull(raw, &end, 10);
+  if (errno != 0 || end == raw || *end != '\0' || raw[0] == '-' || value == 0) {
+    FP_LOG_WARN_FMT("ignoring invalid {}='{}' (expected a positive integer); using {}", env_name,
+                    raw, fallback);
+    return fallback;
+  }
+  return static_cast<uint64_t>(value);
+}
+
+// ------------------------------------------------------------
+// Stage wiring validation
+// ------------------------------------------------------------
+// Runs before any plugin is loaded or thread started, so a malformed flow
+// fails with an error naming the stage and queue instead of an
+// unordered_map::at exception or, in job mode, a flow that never finishes.
+//
+// Returns the number of producer worker threads per queue; the runtime uses
+// it to close each queue once its last producer has exited.
+std::unordered_map<std::string, uint32_t> ValidateStageWiring(
+    const flowpipe::v1::FlowSpec& spec,
+    const std::unordered_map<std::string, std::shared_ptr<QueueRuntime>>& queues,
+    uint64_t max_stage_threads) {
+  std::unordered_set<std::string> stage_names;
+  // uint64_t accumulators: the per-queue sum of worker threads is checked
+  // against uint32_t below instead of silently wrapping.
+  std::unordered_map<std::string, uint64_t> producers;
+  std::unordered_map<std::string, uint64_t> consumers;
+  // Queue graph: input queue -> output queue for every stage with both.
+  std::unordered_map<std::string, std::vector<std::string>> edges;
+
+  for (const auto& s : spec.stages()) {
+    const std::string& name = s.name();
+
+    if (!stage_names.insert(name).second) {
+      FP_LOG_ERROR_FMT("duplicate stage name '{}'", name);
+      throw std::runtime_error("duplicate stage name: " + name);
+    }
+
+    if (s.threads() < 1) {
+      FP_LOG_ERROR_FMT("invalid stage '{}': threads must be >= 1", name);
+      throw std::runtime_error("stage threads must be >= 1: " + name);
+    }
+
+    if (s.threads() > max_stage_threads) {
+      FP_LOG_ERROR_FMT("invalid stage '{}': threads={} exceeds the maximum of {} (set {} to raise)",
+                       name, s.threads(), max_stage_threads, kMaxStageThreadsEnv);
+      throw std::runtime_error("stage threads exceed maximum (" +
+                               std::to_string(max_stage_threads) + "): " + name);
+    }
+
+    if (s.has_input_queue() && queues.find(s.input_queue()) == queues.end()) {
+      FP_LOG_ERROR_FMT("stage '{}' references unknown input queue '{}'", name, s.input_queue());
+      throw std::runtime_error("stage '" + name + "' references unknown input queue '" +
+                               s.input_queue() + "'");
+    }
+
+    if (s.has_output_queue() && queues.find(s.output_queue()) == queues.end()) {
+      FP_LOG_ERROR_FMT("stage '{}' references unknown output queue '{}'", name, s.output_queue());
+      throw std::runtime_error("stage '" + name + "' references unknown output queue '" +
+                               s.output_queue() + "'");
+    }
+
+    if (s.has_input_queue() && s.has_output_queue() && s.input_queue() == s.output_queue()) {
+      FP_LOG_ERROR_FMT("stage '{}' uses queue '{}' as both input and output", name,
+                       s.input_queue());
+      throw std::runtime_error("stage '" + name + "' uses queue '" + s.input_queue() +
+                               "' as both input and output");
+    }
+
+    if (s.has_input_queue()) {
+      consumers[s.input_queue()] += s.threads();
+    }
+    if (s.has_output_queue()) {
+      producers[s.output_queue()] += s.threads();
+    }
+    if (s.has_input_queue() && s.has_output_queue()) {
+      edges[s.input_queue()].push_back(s.output_queue());
+    }
+  }
+
+  // Every queue a stage touches needs both ends: a queue nobody reads fills
+  // up and blocks its producers forever, and a queue nobody writes is never
+  // closed, so its consumers never see end-of-stream. Queues no stage
+  // references are harmless and allowed.
+  for (const auto& [queue, count] : producers) {
+    if (consumers.find(queue) == consumers.end()) {
+      FP_LOG_ERROR_FMT("queue '{}' has producers but no consuming stage", queue);
+      throw std::runtime_error("queue has producers but no consumer: " + queue);
+    }
+    if (count > std::numeric_limits<uint32_t>::max()) {
+      FP_LOG_ERROR_FMT("queue '{}' has too many producer threads ({})", queue, count);
+      throw std::runtime_error("too many producer threads for queue: " + queue);
+    }
+  }
+  for (const auto& [queue, count] : consumers) {
+    (void)count;
+    if (producers.find(queue) == producers.end()) {
+      FP_LOG_ERROR_FMT("queue '{}' has consumers but no producing stage", queue);
+      throw std::runtime_error("queue has consumers but no producer: " + queue);
+    }
+  }
+
+  // Reject cycles (q1 -> A -> q2 -> B -> q1): every queue on a cycle is
+  // closed only when its producers exit, and they in turn wait for it, so a
+  // cyclic flow can never complete. Iterative DFS with three colours.
+  enum class Mark : uint8_t { kUnvisited, kInProgress, kDone };
+  std::unordered_map<std::string, Mark> marks;
+  for (const auto& [start, unused] : edges) {
+    (void)unused;
+    if (marks[start] != Mark::kUnvisited) {
+      continue;
+    }
+    // Stack of (queue, index of next edge to explore).
+    std::vector<std::pair<std::string, size_t>> stack;
+    stack.emplace_back(start, 0);
+    marks[start] = Mark::kInProgress;
+    while (!stack.empty()) {
+      auto& [queue, next] = stack.back();
+      const auto it = edges.find(queue);
+      if (it == edges.end() || next >= it->second.size()) {
+        marks[queue] = Mark::kDone;
+        stack.pop_back();
+        continue;
+      }
+      const std::string target = it->second[next++];
+      const Mark mark = marks[target];
+      if (mark == Mark::kInProgress) {
+        FP_LOG_ERROR_FMT("flow contains a cycle through queue '{}'", target);
+        throw std::runtime_error("flow contains a cycle through queue: " + target);
+      }
+      if (mark == Mark::kUnvisited) {
+        marks[target] = Mark::kInProgress;
+        stack.emplace_back(target, 0);
+      }
+    }
+  }
+
+  std::unordered_map<std::string, uint32_t> producer_threads;
+  producer_threads.reserve(producers.size());
+  for (const auto& [queue, count] : producers) {
+    producer_threads.emplace(queue, static_cast<uint32_t>(count));
+  }
+  return producer_threads;
+}
+
+// Installs the SIGINT/SIGTERM handlers for the duration of Runtime::run()
+// and restores the previous dispositions on every exit path, so the process
+// (or the next run()) is not left pointing at a dead stop flag.
+class ScopedSignalHandler {
+ public:
+  explicit ScopedSignalHandler(std::atomic<bool>& stop_flag) {
+    SignalHandler::install(stop_flag);
+  }
+  ~ScopedSignalHandler() {
+    SignalHandler::uninstall();
+  }
+  ScopedSignalHandler(const ScopedSignalHandler&) = delete;
+  ScopedSignalHandler& operator=(const ScopedSignalHandler&) = delete;
+};
+
 }  // namespace
 
 Runtime::Runtime() = default;
+
+Runtime::Runtime(std::unique_ptr<StageLoader> loader) : registry_(std::move(loader)) {}
 
 int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
   FP_LOG_INFO_FMT("runtime starting: {} stages, {} queues", spec.stages_size(), spec.queues_size());
@@ -190,7 +382,17 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
   StopToken stop{&stop_flag};
   const bool auto_shutdown =
       spec.has_execution() && spec.execution().mode() == flowpipe::v1::EXECUTION_MODE_JOB;
+  // Number of worker threads that have not finished yet. Set to the total
+  // before the first thread starts (see below), never incremented per
+  // thread: otherwise a fast job could drive it to zero, and request stop,
+  // before later stages' threads exist, and those would exit at once
+  // without draining their input queues.
   std::atomic<size_t> active_workers{0};
+  // Set by any worker whose plugin threw; run() then exits non-zero so a
+  // failed job is not reported as a success.
+  std::atomic<bool> stage_failed{false};
+  const uint64_t max_stage_threads = LimitFromEnv(kMaxStageThreadsEnv, kDefaultMaxStageThreads);
+  const uint64_t max_queue_capacity = LimitFromEnv(kMaxQueueCapacityEnv, kDefaultMaxQueueCapacity);
 
   // ------------------------------------------------------------
   // Create runtime queues (QueueRuntime)
@@ -204,6 +406,14 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
     if (q.capacity() == 0) {
       FP_LOG_ERROR_FMT("invalid queue '{}': capacity must be > 0", q.name());
       throw std::runtime_error("queue capacity must be > 0: " + q.name());
+    }
+
+    if (q.capacity() > max_queue_capacity) {
+      FP_LOG_ERROR_FMT(
+          "invalid queue '{}': capacity={} exceeds the maximum of {} (set {} to raise)", q.name(),
+          q.capacity(), max_queue_capacity, kMaxQueueCapacityEnv);
+      throw std::runtime_error("queue capacity exceeds maximum (" +
+                               std::to_string(max_queue_capacity) + "): " + q.name());
     }
 
     if (q.has_schema() && q.schema().schema_id().empty()) {
@@ -241,6 +451,9 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
 
   FP_LOG_INFO_FMT("initialized {} runtime queues", queues.size());
 
+  // Validate names, thread counts and queue wiring before loading any plugin.
+  const auto producer_threads = ValidateStageWiring(spec, queues, max_stage_threads);
+
   std::vector<std::shared_ptr<IQueue<Payload>>> runtime_queues;
   runtime_queues.reserve(queues.size());
   for (const auto& kv : queues) {
@@ -248,7 +461,7 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
     runtime_queues.push_back(kv.second->queue);
   }
 
-  SignalHandler::install(stop_flag);
+  ScopedSignalHandler signal_guard(stop_flag);
 
   // ------------------------------------------------------------
   // Shared context + metrics
@@ -259,6 +472,19 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
 
   std::vector<std::thread> threads;
   std::unordered_map<std::string, std::shared_ptr<std::atomic<uint32_t>>> queue_producer_workers;
+  for (const auto& [queue, count] : producer_threads) {
+    queue_producer_workers.emplace(queue, std::make_shared<std::atomic<uint32_t>>(count));
+  }
+
+  // Called by every worker thread as its last action. In job mode the worker
+  // that brings the count to zero ends the run; because the count starts at
+  // the total, that is only the case once every worker of every stage has
+  // finished (consumers finish only when their input is closed and drained).
+  auto on_worker_exit = [&active_workers, &stop, auto_shutdown]() {
+    if (active_workers.fetch_sub(1) == 1 && auto_shutdown) {
+      stop.request_stop();
+    }
+  };
 
   auto join_workers = [&threads]() {
     for (auto& t : threads) {
@@ -286,28 +512,19 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
   // ------------------------------------------------------------
   // Wire stages (runtime owns execution)
   // ------------------------------------------------------------
+  int exit_code = 0;
   try {
+    // Count every worker up front, before any thread can start and exit.
+    size_t total_workers = 0;
     for (const auto& stage_spec : spec.stages()) {
-      if (!stage_spec.has_output_queue()) {
-        continue;
-      }
-
-      auto& producer_count = queue_producer_workers[stage_spec.output_queue()];
-      if (!producer_count) {
-        producer_count = std::make_shared<std::atomic<uint32_t>>(0);
-      }
-      producer_count->fetch_add(stage_spec.threads());
+      total_workers += stage_spec.threads();
     }
+    active_workers.store(total_workers);
 
     for (const auto& s : spec.stages()) {
       const std::string& stage_name = s.name();
       FP_LOG_INFO_FMT("initializing stage '{}' type={} threads={}", stage_name, s.type(),
                       s.threads());
-
-      if (s.threads() < 1) {
-        FP_LOG_ERROR_FMT("invalid stage '{}': threads must be >= 1", s.name());
-        throw std::runtime_error("stage threads must be >= 1: " + s.name());
-      }
 
       const bool has_input = s.has_input_queue();
       const bool has_output = s.has_output_queue();
@@ -398,42 +615,32 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
             throw std::runtime_error("worker stage is not a source: " + stage_name);
           }
 
-          active_workers.fetch_add(1);
-          try {
-            threads.emplace_back([&, src, worker_stage, out, i, stage_name, should_pin,
-                                  pinning_cpus, should_set_realtime, realtime_priority,
-                                  queue_remaining_producers]() {
-              if (should_pin) {
-                ApplyCpuPinning(stage_name, i, pinning_cpus);
-              }
-              if (should_set_realtime) {
-                ApplyRealtimePriority(stage_name, i, realtime_priority.value());
-              }
-              FP_LOG_DEBUG_FMT("stage '{}' source worker {} started", stage_name, i);
+          threads.emplace_back([&, src, worker_stage, out, i, stage_name, should_pin, pinning_cpus,
+                                should_set_realtime, realtime_priority,
+                                queue_remaining_producers]() {
+            if (should_pin) {
+              ApplyCpuPinning(stage_name, i, pinning_cpus);
+            }
+            if (should_set_realtime) {
+              ApplyRealtimePriority(stage_name, i, realtime_priority.value());
+            }
+            FP_LOG_DEBUG_FMT("stage '{}' source worker {} started", stage_name, i);
 
-              RunSourceStage(src, ctx, *out, &metrics);
+            if (RunSourceStage(src, ctx, *out, &metrics)) {
+              stage_failed.store(true);
+            }
 
-              if (queue_remaining_producers->fetch_sub(1) == 1) {
-                FP_LOG_DEBUG_FMT("stage '{}' source worker {} closing shared output queue",
-                                 stage_name, i);
-                out->queue->close();
-              }
+            if (queue_remaining_producers->fetch_sub(1) == 1) {
+              FP_LOG_DEBUG_FMT("stage '{}' source worker {} closing shared output queue",
+                               stage_name, i);
+              out->queue->close();
+            }
 
-              registry_.destroy_stage(worker_stage);
+            registry_.destroy_stage(worker_stage);
 
-              FP_LOG_DEBUG_FMT("stage '{}' source worker {} stopped", stage_name, i);
-              if (auto_shutdown) {
-                if (active_workers.fetch_sub(1) == 1) {
-                  stop.request_stop();
-                }
-              } else {
-                active_workers.fetch_sub(1);
-              }
-            });
-          } catch (...) {
-            active_workers.fetch_sub(1);
-            throw;
-          }
+            FP_LOG_DEBUG_FMT("stage '{}' source worker {} stopped", stage_name, i);
+            on_worker_exit();
+          });
         }
       } else if (kind == StageKind::kTransform) {
         const auto& in = queues.at(s.input_queue());
@@ -448,42 +655,32 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
             throw std::runtime_error("worker stage is not a transform: " + stage_name);
           }
 
-          active_workers.fetch_add(1);
-          try {
-            threads.emplace_back([&, xf, worker_stage, in, out, i, stage_name, should_pin,
-                                  pinning_cpus, should_set_realtime, realtime_priority,
-                                  queue_remaining_producers]() {
-              if (should_pin) {
-                ApplyCpuPinning(stage_name, i, pinning_cpus);
-              }
-              if (should_set_realtime) {
-                ApplyRealtimePriority(stage_name, i, realtime_priority.value());
-              }
-              FP_LOG_DEBUG_FMT("stage '{}' transform worker {} started", stage_name, i);
+          threads.emplace_back([&, xf, worker_stage, in, out, i, stage_name, should_pin,
+                                pinning_cpus, should_set_realtime, realtime_priority,
+                                queue_remaining_producers]() {
+            if (should_pin) {
+              ApplyCpuPinning(stage_name, i, pinning_cpus);
+            }
+            if (should_set_realtime) {
+              ApplyRealtimePriority(stage_name, i, realtime_priority.value());
+            }
+            FP_LOG_DEBUG_FMT("stage '{}' transform worker {} started", stage_name, i);
 
-              RunTransformStage(xf, ctx, *in, *out, &metrics);
+            if (RunTransformStage(xf, ctx, *in, *out, &metrics)) {
+              stage_failed.store(true);
+            }
 
-              if (queue_remaining_producers->fetch_sub(1) == 1) {
-                FP_LOG_DEBUG_FMT("stage '{}' transform worker {} closing shared output queue",
-                                 stage_name, i);
-                out->queue->close();
-              }
+            if (queue_remaining_producers->fetch_sub(1) == 1) {
+              FP_LOG_DEBUG_FMT("stage '{}' transform worker {} closing shared output queue",
+                               stage_name, i);
+              out->queue->close();
+            }
 
-              registry_.destroy_stage(worker_stage);
+            registry_.destroy_stage(worker_stage);
 
-              FP_LOG_DEBUG_FMT("stage '{}' transform worker {} stopped", stage_name, i);
-              if (auto_shutdown) {
-                if (active_workers.fetch_sub(1) == 1) {
-                  stop.request_stop();
-                }
-              } else {
-                active_workers.fetch_sub(1);
-              }
-            });
-          } catch (...) {
-            active_workers.fetch_sub(1);
-            throw;
-          }
+            FP_LOG_DEBUG_FMT("stage '{}' transform worker {} stopped", stage_name, i);
+            on_worker_exit();
+          });
         }
       } else if (kind == StageKind::kSink) {
         const auto& in = queues.at(s.input_queue());
@@ -496,35 +693,25 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
             throw std::runtime_error("worker stage is not a sink: " + stage_name);
           }
 
-          active_workers.fetch_add(1);
-          try {
-            threads.emplace_back([&, sink, worker_stage, in, i, stage_name, should_pin,
-                                  pinning_cpus, should_set_realtime, realtime_priority]() {
-              if (should_pin) {
-                ApplyCpuPinning(stage_name, i, pinning_cpus);
-              }
-              if (should_set_realtime) {
-                ApplyRealtimePriority(stage_name, i, realtime_priority.value());
-              }
-              FP_LOG_DEBUG_FMT("stage '{}' sink worker {} started", stage_name, i);
+          threads.emplace_back([&, sink, worker_stage, in, i, stage_name, should_pin, pinning_cpus,
+                                should_set_realtime, realtime_priority]() {
+            if (should_pin) {
+              ApplyCpuPinning(stage_name, i, pinning_cpus);
+            }
+            if (should_set_realtime) {
+              ApplyRealtimePriority(stage_name, i, realtime_priority.value());
+            }
+            FP_LOG_DEBUG_FMT("stage '{}' sink worker {} started", stage_name, i);
 
-              RunSinkStage(sink, ctx, *in, &metrics);
+            if (RunSinkStage(sink, ctx, *in, &metrics)) {
+              stage_failed.store(true);
+            }
 
-              registry_.destroy_stage(worker_stage);
+            registry_.destroy_stage(worker_stage);
 
-              FP_LOG_DEBUG_FMT("stage '{}' sink worker {} stopped", stage_name, i);
-              if (auto_shutdown) {
-                if (active_workers.fetch_sub(1) == 1) {
-                  stop.request_stop();
-                }
-              } else {
-                active_workers.fetch_sub(1);
-              }
-            });
-          } catch (...) {
-            active_workers.fetch_sub(1);
-            throw;
-          }
+            FP_LOG_DEBUG_FMT("stage '{}' sink worker {} stopped", stage_name, i);
+            on_worker_exit();
+          });
         }
       }
     }
@@ -544,6 +731,20 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
       // written by the signal handler is bridged to the atomic<bool> stop flag,
       // keeping the signal handler itself async-signal-safe.
       SignalHandler::relay();
+
+      // A streaming flow is meant to run until it is signalled. If every
+      // worker has exited on its own (sources ran dry, or there are no
+      // stages) nothing is left to do: report it as an error rather than
+      // idling forever. A worker that failed requests stop before it exits,
+      // so re-checking stop_requested() tells the two apart.
+      if (!auto_shutdown && active_workers.load() == 0 && !stop.stop_requested()) {
+        FP_LOG_ERROR(
+            "streaming flow: all stage workers exited without a stop request; shutting down");
+        exit_code = 1;
+        stop.request_stop();
+        break;
+      }
+
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
@@ -562,6 +763,16 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
 
   release_queues();
   registry_.shutdown();
+
+  if (exit_code == 0 && stage_failed.load()) {
+    FP_LOG_ERROR("a stage failed with an exception");
+    exit_code = 1;
+  }
+
+  if (exit_code != 0) {
+    FP_LOG_ERROR_FMT("runtime exited with code {}", exit_code);
+    return exit_code;
+  }
 
   FP_LOG_INFO("runtime exited cleanly");
   return 0;

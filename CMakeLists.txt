@@ -131,6 +131,13 @@ if(CLANG_FORMAT_EXE)
 endif()
 
 # --------------------------------------------------
+# Hardening (stack protector, _FORTIFY_SOURCE, full RELRO) for the runtime
+# and stage plugins: see cmake/Hardening.cmake
+# --------------------------------------------------
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Hardening.cmake)
+
+# --------------------------------------------------
 # Subdirectories
 # --------------------------------------------------
 

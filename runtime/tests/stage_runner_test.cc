@@ -155,6 +155,24 @@ class ThrowingSinkStage : public ISinkStage {
   }
 };
 
+// Wraps a well-behaved stage but throws from name(), as a buggy plugin might.
+// The runners call name() on the worker thread outside their own try/catch;
+// an escaping exception there would std::terminate the whole runtime.
+template <typename Base>
+class ThrowingNameStage : public Base {
+ public:
+  using Base::Base;
+
+  std::string name() const override {
+    if (throw_std_) {
+      throw std::runtime_error("name boom");
+    }
+    throw 7;  // NOLINT: deliberately not a std::exception
+  }
+
+  bool throw_std_ = true;
+};
+
 QueueRuntime MakeQueueRuntime(const std::string& name, uint32_t capacity,
                               std::string schema_id = {}) {
   return QueueRuntime{
@@ -244,6 +262,24 @@ TEST(RunSourceStageTest, ExceptionRequestsGlobalStop) {
   EXPECT_TRUE(stop_flag.load());
   EXPECT_EQ(metrics.error_calls, 1);
   EXPECT_EQ(metrics.queue_enqueues, 0);
+}
+
+TEST(RunSourceStageTest, ThrowingNameDoesNotTerminate) {
+  for (const bool throw_std : {true, false}) {
+    auto output = MakeQueueRuntime("out", 4);
+    std::atomic<bool> stop_flag{false};
+    StageContext ctx{StopToken(&stop_flag)};
+
+    ThrowingNameStage<FakeSourceStage> stage(std::vector<Payload>(2));
+    stage.throw_std_ = throw_std;
+    RecordingStageMetrics metrics;
+
+    RunSourceStage(&stage, ctx, output, &metrics);
+
+    // The stage still ran under a placeholder name.
+    EXPECT_EQ(metrics.queue_enqueues, 2);
+    EXPECT_FALSE(stop_flag.load());
+  }
 }
 
 TEST(RunSourceStageTest, OutputSchemaMismatchDropsPayloadAndRecordsError) {
@@ -424,6 +460,23 @@ TEST(RunTransformStageTest, WorkerExceptionRequestsGlobalStopAndUnblocksPeers) {
   EXPECT_TRUE(stop_flag.load());
 }
 
+TEST(RunTransformStageTest, ThrowingNameDoesNotTerminate) {
+  auto input = MakeQueueRuntime("in", 4);
+  auto output = MakeQueueRuntime("out", 4);
+  std::atomic<bool> stop_flag{false};
+  StageContext ctx{StopToken(&stop_flag)};
+
+  ASSERT_TRUE(input.queue->push(Payload{}, ctx.stop));
+  input.queue->close();
+
+  ThrowingNameStage<FakeTransformStage> stage;
+  RecordingStageMetrics metrics;
+  RunTransformStage(&stage, ctx, input, output, &metrics);
+
+  EXPECT_EQ(stage.seen_inputs.size(), 1u);
+  EXPECT_EQ(metrics.queue_enqueues, 1);
+}
+
 TEST(RunTransformStageTest, StopsWhenCancelledBeforeWork) {
   auto input = MakeQueueRuntime("in", 1);
   auto output = MakeQueueRuntime("out", 1);
@@ -469,6 +522,22 @@ TEST(RunSinkStageTest, ConsumesPayloadsAndRecordsMetrics) {
   ASSERT_EQ(stage.seen_inputs.size(), 2u);
   EXPECT_EQ(stage.seen_inputs[0].flags, 1u);
   EXPECT_EQ(stage.seen_inputs[1].flags, 2u);
+}
+
+TEST(RunSinkStageTest, ThrowingNameDoesNotTerminate) {
+  auto input = MakeQueueRuntime("in", 4);
+  std::atomic<bool> stop_flag{false};
+  StageContext ctx{StopToken(&stop_flag)};
+
+  ASSERT_TRUE(input.queue->push(Payload{}, ctx.stop));
+  input.queue->close();
+
+  ThrowingNameStage<FakeSinkStage> stage;
+  stage.throw_std_ = false;
+  RecordingStageMetrics metrics;
+  RunSinkStage(&stage, ctx, input, &metrics);
+
+  EXPECT_EQ(stage.seen_inputs.size(), 1u);
 }
 
 TEST(RunSinkStageTest, StopsWhenCancelledBeforeWork) {

@@ -65,6 +65,10 @@ target_compile_features(stage_noop_transform
         PRIVATE cxx_std_20
 )
 
+if(COMMAND flowpipe_harden)
+    flowpipe_harden(stage_noop_transform)
+endif()
+
 install(TARGETS stage_noop_transform
         LIBRARY DESTINATION ${CMAKE_INSTALL_PREFIX}/plugins
 )

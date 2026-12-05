@@ -100,6 +100,8 @@ target_link_libraries(runtime_test
     PRIVATE
         flowpipe_runtime
         flowpipe_proto
+        # The job-drain regression test installs a delaying log sink.
+        spdlog::spdlog
         ${GTEST_MAIN_TARGET}
 )
 add_dependencies(runtime_test
@@ -170,9 +172,33 @@ file(GENERATE OUTPUT ${FP_CLI_DIR}/bad_field.yaml CONTENT "no_such_field: 1\n")
 file(GENERATE OUTPUT ${FP_CLI_DIR}/bad_syntax.yaml CONTENT "queues: [unclosed\n")
 file(GENERATE OUTPUT ${FP_CLI_DIR}/bad_field.json CONTENT "{\"no_such_field\": 1}\n")
 file(GENERATE OUTPUT ${FP_CLI_DIR}/flow.txt CONTENT "not a flow\n")
+# Valid syntax, invalid flow (duplicate stage names): Runtime::run throws.
+file(GENERATE OUTPUT ${FP_CLI_DIR}/invalid_flow.yaml CONTENT "\
+execution:
+  mode: EXECUTION_MODE_JOB
+queues:
+  - name: q1
+    capacity: 8
+stages:
+  - name: dup
+    type: noop_source
+    plugin: $<TARGET_FILE:stage_noop_source>
+    threads: 1
+    output_queue: q1
+  - name: dup
+    type: stdout_sink
+    plugin: $<TARGET_FILE:stage_stdout_sink>
+    threads: 1
+    input_queue: q1
+")
 
 add_test(NAME flow_runtime_cli.job_yaml COMMAND flow_runtime ${FP_CLI_DIR}/job.yaml)
 set_tests_properties(flow_runtime_cli.job_yaml PROPERTIES PASS_REGULAR_EXPRESSION "cli #2")
+# The runtime's exception must become a logged error (and exit code 1), not
+# std::terminate; only main's catch block prints "runtime failed:".
+add_test(NAME flow_runtime_cli.invalid_flow_exits_cleanly COMMAND flow_runtime ${FP_CLI_DIR}/invalid_flow.yaml)
+set_tests_properties(flow_runtime_cli.invalid_flow_exits_cleanly PROPERTIES
+    PASS_REGULAR_EXPRESSION "runtime failed: .*dup")
 add_test(NAME flow_runtime_cli.job_json COMMAND flow_runtime ${FP_CLI_DIR}/job.json)
 set_tests_properties(flow_runtime_cli.job_json PROPERTIES PASS_REGULAR_EXPRESSION "noop_source #1")
 

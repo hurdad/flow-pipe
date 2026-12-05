@@ -110,6 +110,10 @@ target_compile_options(flowpipe_runtime
         -Wpedantic
 )
 
+if(COMMAND flowpipe_harden)
+    flowpipe_harden(flowpipe_runtime)
+endif()
+
 # ------------------------------------------------------------
 # Runtime executable
 # ------------------------------------------------------------
@@ -124,6 +128,10 @@ target_link_libraries(flow_runtime
         yaml-cpp
         spdlog::spdlog
 )
+
+if(COMMAND flowpipe_harden)
+    flowpipe_harden(flow_runtime)
+endif()
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
