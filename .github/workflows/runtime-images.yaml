@@ -87,7 +87,22 @@ jobs:
         run: cmake --build build
 
       - name: Run runtime tests
-        run: ctest --test-dir build/runtime/tests --output-on-failure
+        run: |
+          set -o pipefail
+          if ctest --test-dir build/runtime/tests --output-on-failure 2>&1 | tee ctest.log; then
+            exit 0
+          fi
+          # Job logs need a signed-in GitHub user; annotations are public.
+          # Publish each failing test with the tail of its output.
+          failed=build/runtime/tests/Testing/Temporary/LastTestsFailed.log
+          if [ -f "$failed" ]; then
+            cut -d: -f2- "$failed" | while read -r t; do
+              out=$(ctest --test-dir build/runtime/tests --output-on-failure -R "^${t}\$" 2>&1 | tail -n 40 || true)
+              out=${out//'%'/'%25'}; out=${out//$'\r'/'%0D'}; out=${out//$'\n'/'%0A'}
+              echo "::error title=${t}::${out}"
+            done
+          fi
+          exit 1
 
   # ------------------------------------------------------------
   # 3. Build & push runtime image (root of tree) per-arch

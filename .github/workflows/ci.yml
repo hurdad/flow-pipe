@@ -180,7 +180,13 @@ jobs:
           # before any flow-pipe code runs. It runs under ASan+UBSan.
           - name: tsan
             sanitize: thread
-            exclude_tests: "RejectsConfigurationAndDestroysInstance"
+            # Ubuntu's libprotobuf and opentelemetry-cpp are not built with
+            # TSan. Code that builds a protobuf Map (every google.protobuf.Struct
+            # stage config) segfaults inside map.h under -fsanitize=thread, and
+            # TSan misreads OTel's batch processor mutexes. These tests still
+            # run in the ASan/UBSan job and the coverage build; the threading
+            # in stage_runner and the queues stays covered here.
+            exclude_tests: "RejectsConfigurationAndDestroysInstance|^RuntimeTest\\.|^ObservabilityInitTest\\.|^ProtobufConfigParserTest\\.|ConvertedFlowParsesIntoFlowSpec"
     container:
       image: ubuntu:26.04
       # seccomp=unconfined: TSan re-execs itself with ASLR disabled when the
