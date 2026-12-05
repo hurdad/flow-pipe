@@ -48,7 +48,7 @@ func (s *SchemaRegistryServer) CreateSchema(ctx context.Context, r *flowpipev1.C
 
 	created, err := s.store.CreateSchema(ctx, schemaToModel(schema))
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return modelToSchema(created), nil
 }
@@ -60,7 +60,7 @@ func (s *SchemaRegistryServer) GetSchema(ctx context.Context, r *flowpipev1.GetS
 	}
 	schema, err := s.store.GetSchema(ctx, r.GetSchemaId(), r.GetVersion())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return modelToSchema(schema), nil
 }
@@ -70,22 +70,24 @@ func (s *SchemaRegistryServer) ListSchemaVersions(ctx context.Context, r *flowpi
 	if err := validateSchemaID(r.GetSchemaId()); err != nil {
 		return nil, err
 	}
-	schemas, err := s.store.ListSchemaVersions(ctx, r.GetSchemaId())
+	schemas, next, err := s.store.ListSchemaVersions(ctx, r.GetSchemaId(), pageSize(r.GetPageSize()), r.GetPageToken())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
-	return &flowpipev1.ListSchemaVersionsResponse{Schemas: modelsToSchemas(schemas)}, nil
+	return &flowpipev1.ListSchemaVersionsResponse{Schemas: modelsToSchemas(schemas), NextPageToken: next}, nil
 }
 
 func (s *SchemaRegistryServer) DeleteSchema(ctx context.Context, r *flowpipev1.DeleteSchemaRequest) (*emptypb.Empty, error) {
 	slog.DebugContext(ctx, "delete schema request", slog.String("schema_id", r.GetSchemaId()))
+	// The store refuses (FailedPrecondition) while an active flow version
+	// references the schema.
 	// Critical: "." or ".." would turn the store's prefix delete into a
 	// delete of every schema (or every flow and schema).
 	if err := validateSchemaID(r.GetSchemaId()); err != nil {
 		return nil, err
 	}
 	if err := s.store.DeleteSchema(ctx, r.GetSchemaId()); err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return &emptypb.Empty{}, nil
 }

@@ -61,14 +61,16 @@ func writeFlow(t *testing.T, body string) string {
 func resetGlobals(t *testing.T) {
 	t.Helper()
 	saved := struct {
-		apiKey, cert, server string
-		tls, verbose         bool
-	}{apiKey, grpcTLSCertFile, grpcTLSServerName, grpcTLSEnabled, verbose}
+		apiKey, keyFile, cert, server, addr string
+		tls, verbose                        bool
+		timeout                             time.Duration
+	}{apiKey, apiKeyFile, grpcTLSCertFile, grpcTLSServerName, apiAddr, grpcTLSEnabled, verbose, requestTimeout}
 	t.Cleanup(func() {
-		apiKey, grpcTLSCertFile, grpcTLSServerName = saved.apiKey, saved.cert, saved.server
-		grpcTLSEnabled, verbose = saved.tls, saved.verbose
+		apiKey, apiKeyFile, grpcTLSCertFile, grpcTLSServerName = saved.apiKey, saved.keyFile, saved.cert, saved.server
+		apiAddr, grpcTLSEnabled, verbose, requestTimeout = saved.addr, saved.tls, saved.verbose, saved.timeout
 	})
-	apiKey, grpcTLSCertFile, grpcTLSServerName, grpcTLSEnabled, verbose = "", "", "", false, false
+	apiKey, apiKeyFile, grpcTLSCertFile, grpcTLSServerName, grpcTLSEnabled, verbose = "", "", "", "", false, false
+	requestTimeout = 5 * time.Second
 }
 
 // ------------------------------------------------------------
@@ -165,7 +167,7 @@ func closedAddr(t *testing.T) string {
 func TestSubmitCommand(t *testing.T) {
 	resetGlobals(t)
 	api := &fakeAPI{}
-	submitAPIAddr, submitTimeout = startFakeAPI(t, api), 5*time.Second
+	apiAddr, requestTimeout = startFakeAPI(t, api), 5*time.Second
 	apiKey = "secret"
 
 	if err := submitCmd.RunE(submitCmd, []string{writeFlow(t, validFlow)}); err != nil {
@@ -213,9 +215,9 @@ func TestPlaintextAPIKeyWarning(t *testing.T) {
 
 func TestSubmitCommandErrors(t *testing.T) {
 	resetGlobals(t)
-	submitTimeout = 2 * time.Second
+	requestTimeout = 2 * time.Second
 
-	submitAPIAddr = startFakeAPI(t, &fakeAPI{})
+	apiAddr = startFakeAPI(t, &fakeAPI{})
 	if err := submitCmd.RunE(submitCmd, []string{filepath.Join(t.TempDir(), "missing.yaml")}); err == nil {
 		t.Fatal("missing file: expected error")
 	}
@@ -223,12 +225,12 @@ func TestSubmitCommandErrors(t *testing.T) {
 		t.Fatal("invalid flow: expected error")
 	}
 
-	submitAPIAddr = ""
+	apiAddr = ""
 	if err := submitCmd.RunE(submitCmd, []string{writeFlow(t, validFlow)}); err == nil {
 		t.Fatal("no address: expected error")
 	}
 
-	submitAPIAddr = startFakeAPI(t, &fakeAPI{fail: true})
+	apiAddr = startFakeAPI(t, &fakeAPI{fail: true})
 	err := submitCmd.RunE(submitCmd, []string{writeFlow(t, validFlow)})
 	if err == nil || !strings.Contains(err.Error(), "submit flow") {
 		t.Fatalf("server error: %v", err)
@@ -238,7 +240,7 @@ func TestSubmitCommandErrors(t *testing.T) {
 func TestUpdateCommand(t *testing.T) {
 	resetGlobals(t)
 	api := &fakeAPI{}
-	updateAPIAddr, updateTimeout = startFakeAPI(t, api), 5*time.Second
+	apiAddr, requestTimeout = startFakeAPI(t, api), 5*time.Second
 	t.Cleanup(func() { updateName = "" })
 
 	updateName = ""
@@ -260,9 +262,9 @@ func TestUpdateCommand(t *testing.T) {
 
 func TestUpdateCommandErrors(t *testing.T) {
 	resetGlobals(t)
-	updateTimeout = 2 * time.Second
+	requestTimeout = 2 * time.Second
 	updateName = ""
-	updateAPIAddr = startFakeAPI(t, &fakeAPI{})
+	apiAddr = startFakeAPI(t, &fakeAPI{})
 
 	if err := updateCmd.RunE(updateCmd, []string{filepath.Join(t.TempDir(), "missing.yaml")}); err == nil {
 		t.Fatal("missing file: expected error")
@@ -271,12 +273,12 @@ func TestUpdateCommandErrors(t *testing.T) {
 		t.Fatal("invalid flow: expected error")
 	}
 
-	updateAPIAddr = ""
+	apiAddr = ""
 	if err := updateCmd.RunE(updateCmd, []string{writeFlow(t, validFlow)}); err == nil {
 		t.Fatal("no address: expected error")
 	}
 
-	updateAPIAddr = startFakeAPI(t, &fakeAPI{fail: true})
+	apiAddr = startFakeAPI(t, &fakeAPI{fail: true})
 	err := updateCmd.RunE(updateCmd, []string{writeFlow(t, validFlow)})
 	if err == nil || !strings.Contains(err.Error(), "update flow") {
 		t.Fatalf("server error: %v", err)
@@ -286,7 +288,7 @@ func TestUpdateCommandErrors(t *testing.T) {
 func TestStopCommand(t *testing.T) {
 	resetGlobals(t)
 	api := &fakeAPI{}
-	stopAPIAddr, stopTimeout = startFakeAPI(t, api), 5*time.Second
+	apiAddr, requestTimeout = startFakeAPI(t, api), 5*time.Second
 
 	if err := stopCmd.RunE(stopCmd, []string{"flow-x"}); err != nil {
 		t.Fatalf("stop: %v", err)
@@ -295,12 +297,12 @@ func TestStopCommand(t *testing.T) {
 		t.Fatalf("delete request: %v", api.deleteReq)
 	}
 
-	stopAPIAddr = startFakeAPI(t, &fakeAPI{fail: true})
+	apiAddr = startFakeAPI(t, &fakeAPI{fail: true})
 	if err := stopCmd.RunE(stopCmd, []string{"flow-x"}); err == nil || !strings.Contains(err.Error(), "delete flow") {
 		t.Fatalf("server error: %v", err)
 	}
 
-	stopAPIAddr = ""
+	apiAddr = ""
 	if err := stopCmd.RunE(stopCmd, []string{"flow-x"}); err == nil {
 		t.Fatal("no address: expected error")
 	}
@@ -313,8 +315,8 @@ func TestStopCommand(t *testing.T) {
 func TestReadCommandsPropagateErrors(t *testing.T) {
 	resetGlobals(t)
 	failing := startFakeAPI(t, &fakeAPI{fail: true})
-	getAPIAddr, listAPIAddr, statusAPIAddr, rollbackAPIAddr = "", "", "", ""
-	getTimeout, listTimeout, statusTimeout, rollbackTimeout = time.Second, time.Second, time.Second, time.Second
+	apiAddr = ""
+	requestTimeout = time.Second
 	rollbackVersion = 1
 
 	cases := []struct {
@@ -322,10 +324,10 @@ func TestReadCommandsPropagateErrors(t *testing.T) {
 		run  func() error
 		addr *string
 	}{
-		{"get", func() error { return getCmd.RunE(getCmd, []string{"f"}) }, &getAPIAddr},
-		{"list", func() error { return listCmd.RunE(listCmd, nil) }, &listAPIAddr},
-		{"status", func() error { return statusCmd.RunE(statusCmd, []string{"f"}) }, &statusAPIAddr},
-		{"rollback", func() error { return rollbackCmd.RunE(rollbackCmd, []string{"f"}) }, &rollbackAPIAddr},
+		{"get", func() error { return getCmd.RunE(getCmd, []string{"f"}) }, &apiAddr},
+		{"list", func() error { return listCmd.RunE(listCmd, nil) }, &apiAddr},
+		{"status", func() error { return statusCmd.RunE(statusCmd, []string{"f"}) }, &apiAddr},
+		{"rollback", func() error { return rollbackCmd.RunE(rollbackCmd, []string{"f"}) }, &apiAddr},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,7 +344,7 @@ func TestReadCommandsPropagateErrors(t *testing.T) {
 		})
 	}
 
-	rollbackAPIAddr = failing
+	apiAddr = failing
 	rollbackVersion = 0
 	if err := rollbackCmd.RunE(rollbackCmd, []string{"f"}); err == nil {
 		t.Fatal("rollback without version: expected error")
@@ -357,8 +359,8 @@ func TestSchemaCommands(t *testing.T) {
 	resetGlobals(t)
 	api := &fakeAPI{}
 	addr := startFakeAPI(t, api)
-	schemaCreateAPIAddr, schemaGetAPIAddr, schemaListAPIAddr, schemaDeleteAPIAddr = addr, addr, addr, addr
-	schemaCreateTimeout, schemaGetTimeout, schemaListTimeout, schemaDeleteTimeout = 5*time.Second, 5*time.Second, 5*time.Second, 5*time.Second
+	apiAddr = addr
+	requestTimeout = 5 * time.Second
 
 	schemaFile := filepath.Join(t.TempDir(), "schema.json")
 	if err := os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o600); err != nil {
@@ -413,7 +415,7 @@ func TestSchemaCommands(t *testing.T) {
 func TestSchemaCommandErrors(t *testing.T) {
 	resetGlobals(t)
 	failing := startFakeAPI(t, &fakeAPI{fail: true})
-	schemaCreateTimeout, schemaGetTimeout, schemaListTimeout, schemaDeleteTimeout = time.Second, time.Second, time.Second, time.Second
+	requestTimeout = time.Second
 
 	schemaFile := filepath.Join(t.TempDir(), "schema.json")
 	if err := os.WriteFile(schemaFile, []byte(`{}`), 0o600); err != nil {
@@ -421,7 +423,7 @@ func TestSchemaCommandErrors(t *testing.T) {
 	}
 
 	// create: bad format, missing file, no address, server error
-	schemaCreateAPIAddr = failing
+	apiAddr = failing
 	schemaCreateFormat, schemaCreateFilePath = "xml", schemaFile
 	if err := schemaCreateCmd.RunE(schemaCreateCmd, []string{"s"}); err == nil {
 		t.Fatal("bad format: expected error")
@@ -431,25 +433,25 @@ func TestSchemaCommandErrors(t *testing.T) {
 		t.Fatal("no file: expected error")
 	}
 	schemaCreateFilePath = schemaFile
-	schemaCreateAPIAddr = ""
+	apiAddr = ""
 	if err := schemaCreateCmd.RunE(schemaCreateCmd, []string{"s"}); err == nil {
 		t.Fatal("no address: expected error")
 	}
-	schemaCreateAPIAddr = failing
+	apiAddr = failing
 	if err := schemaCreateCmd.RunE(schemaCreateCmd, []string{"s"}); err == nil || !strings.Contains(err.Error(), "create schema") {
 		t.Fatalf("server error: %v", err)
 	}
 
 	// get: bad version, no address, server error
-	schemaGetAPIAddr = failing
+	apiAddr = failing
 	if err := schemaGetCmd.RunE(schemaGetCmd, []string{"s", "zero"}); err == nil {
 		t.Fatal("bad version: expected error")
 	}
-	schemaGetAPIAddr = ""
+	apiAddr = ""
 	if err := schemaGetCmd.RunE(schemaGetCmd, []string{"s", "1"}); err == nil {
 		t.Fatal("no address: expected error")
 	}
-	schemaGetAPIAddr = failing
+	apiAddr = failing
 	if err := schemaGetCmd.RunE(schemaGetCmd, []string{"s", "1"}); err == nil || !strings.Contains(err.Error(), "get schema") {
 		t.Fatalf("server error: %v", err)
 	}
@@ -460,8 +462,8 @@ func TestSchemaCommandErrors(t *testing.T) {
 		addr *string
 		want string
 	}{
-		{func() error { return schemaListCmd.RunE(schemaListCmd, []string{"s"}) }, &schemaListAPIAddr, "list schema versions"},
-		{func() error { return schemaDeleteCmd.RunE(schemaDeleteCmd, []string{"s"}) }, &schemaDeleteAPIAddr, "delete schema"},
+		{func() error { return schemaListCmd.RunE(schemaListCmd, []string{"s"}) }, &apiAddr, "list schema versions"},
+		{func() error { return schemaDeleteCmd.RunE(schemaDeleteCmd, []string{"s"}) }, &apiAddr, "delete schema"},
 	} {
 		*tc.addr = ""
 		if err := tc.run(); err == nil {
@@ -637,7 +639,7 @@ func TestDialAPIWithTLSAndAPIKey(t *testing.T) {
 
 	grpcTLSEnabled, grpcTLSCertFile, grpcTLSServerName = true, certPath, "flow-api.test"
 	apiKey = "Bearer already-prefixed"
-	stopAPIAddr, stopTimeout = addr, 5*time.Second
+	apiAddr, requestTimeout = addr, 5*time.Second
 
 	if err := stopCmd.RunE(stopCmd, []string{"secure"}); err != nil {
 		t.Fatalf("stop over TLS: %v", err)

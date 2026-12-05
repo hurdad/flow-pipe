@@ -156,7 +156,8 @@ Ensure `flow_runtime` and the stage plugins are installed locally (see `runtime/
 
 ### `submit`
 
-Submit a flow to the flow-pipe API.
+Create a new flow on the flow-pipe API. Submitting a flow that already
+exists fails with `AlreadyExists`; use `update` to add a version.
 
 ```bash
 flowctl submit flow.yaml --api localhost:9090
@@ -167,9 +168,11 @@ Behavior:
 - send it to the API over gRPC
 - print a success message if the request completes
 
-Flags:
-- `--api` – API address (defaults to `localhost:9090`)
+Connection flags (global: they may appear before or after the subcommand and
+apply to every API command):
+- `--api` – API gRPC address as `host:port`, not a URL (default `localhost:9090`, or set `FLOW_API_ADDR`)
 - `--api-key` – API key for authenticated APIs (or set `FLOW_API_KEY`)
+- `--api-key-file` – file containing the API key, used when `--api-key` is empty (or set `FLOW_API_KEY_FILE`); keeps the key out of argv
 - `--grpc-tls-enabled` – enable gRPC TLS (or set `FLOW_GRPC_TLS_ENABLED`)
 - `--grpc-tls-cert` – gRPC TLS certificate path (or set `FLOW_GRPC_TLS_CERT`)
 - `--grpc-tls-server-name` – expected TLS server name (or set `FLOW_GRPC_TLS_SERVER_NAME`)
@@ -200,8 +203,19 @@ flowctl list --api localhost:9090
 ```
 
 Behavior:
-- fetch all flows
+- fetch all flows (every page)
 - print the list as JSON (proto field names)
+
+---
+
+### `versions`
+
+List a flow's stored versions, newest first, with the active one marked.
+These are the valid `rollback` targets.
+
+```bash
+flowctl versions flow-name --api localhost:9090
+```
 
 ---
 
@@ -266,7 +280,8 @@ Returns the available versions for the schema id.
 
 #### `schema delete`
 
-Delete all versions for a schema id.
+Delete all versions for a schema id. Refused (`FailedPrecondition`) while
+the active version of any flow references the schema.
 
 ```bash
 flowctl schema delete schema-id --api localhost:9090
@@ -288,9 +303,8 @@ Behavior:
 - print a success message if the request completes
 
 Flags:
-- `--api` – API address (defaults to `localhost:9090`)
-- `--timeout` – gRPC request timeout (default 5s)
 - `--name` – override the flow name (defaults to the spec name)
+- `--expected-version` – only update if this is still the flow's active version (otherwise `Aborted`)
 
 ---
 
@@ -307,8 +321,6 @@ Behavior:
 - print the updated flow as JSON (proto field names)
 
 Flags:
-- `--api` – API address (defaults to `localhost:9090`)
-- `--timeout` – gRPC request timeout (default 5s)
 - `--version` – flow version to roll back to (required)
 
 ---
@@ -324,10 +336,6 @@ flowctl stop flow-name --api localhost:9090
 Behavior:
 - delete the flow in the API
 - print a success message if the request completes
-
-Flags:
-- `--api` – API address (defaults to `localhost:9090`)
-- `--timeout` – gRPC request timeout (default 5s)
 
 ---
 

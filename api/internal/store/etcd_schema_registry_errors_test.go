@@ -43,7 +43,7 @@ func TestCreateSchemaValidation(t *testing.T) {
 	if _, err := st.GetSchema(ctx, "", 0); err == nil {
 		t.Error("GetSchema: expected error for empty id")
 	}
-	if _, err := st.ListSchemaVersions(ctx, ""); err == nil {
+	if _, _, err := st.ListSchemaVersions(ctx, "", 0, ""); err == nil {
 		t.Error("ListSchemaVersions: expected error for empty id")
 	}
 	if err := st.DeleteSchema(ctx, ""); err == nil {
@@ -100,7 +100,7 @@ func TestSchemaCorruptData(t *testing.T) {
 	if _, err := st.GetSchema(ctx, "garbled", 1); err == nil {
 		t.Fatal("GetSchema: expected JSON error")
 	}
-	if _, err := st.ListSchemaVersions(ctx, "garbled"); err == nil {
+	if _, _, err := st.ListSchemaVersions(ctx, "garbled", 0, ""); err == nil {
 		t.Fatal("ListSchemaVersions: expected JSON error")
 	}
 }
@@ -119,7 +119,7 @@ func TestSchemaStoreErrorsFromEtcd(t *testing.T) {
 	if _, err := st.GetSchema(ctx, "x", 1); err == nil {
 		t.Error("GetSchema(v1): expected error")
 	}
-	if _, err := st.ListSchemaVersions(ctx, "x"); err == nil {
+	if _, _, err := st.ListSchemaVersions(ctx, "x", 0, ""); err == nil {
 		t.Error("ListSchemaVersions: expected error")
 	}
 	if err := st.DeleteSchema(ctx, "x"); err == nil {

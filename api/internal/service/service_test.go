@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -21,9 +25,15 @@ var errBoom = errors.New("boom")
 type fakeStore struct {
 	err error
 
-	gotName    string
-	gotSpec    *flowpipev1.FlowSpec
-	gotVersion uint64
+	gotName     string
+	gotSpec     *flowpipev1.FlowSpec
+	gotVersion  uint64
+	gotExpected *uint64
+	gotPageSize int
+	gotToken    string
+	nextToken   string
+	versions    []*flowpipev1.FlowVersionSummary
+	pingErr     error
 
 	flow   *flowpipev1.Flow
 	flows  []*flowpipev1.Flow
@@ -41,8 +51,8 @@ func (f *fakeStore) CreateFlow(_ context.Context, s *flowpipev1.FlowSpec) (*flow
 	return f.flow, f.err
 }
 
-func (f *fakeStore) UpdateFlow(_ context.Context, name string, s *flowpipev1.FlowSpec) (*flowpipev1.Flow, error) {
-	f.gotName, f.gotSpec = name, s
+func (f *fakeStore) UpdateFlow(_ context.Context, name string, s *flowpipev1.FlowSpec, expected *uint64) (*flowpipev1.Flow, error) {
+	f.gotName, f.gotSpec, f.gotExpected = name, s, expected
 	return f.flow, f.err
 }
 
@@ -51,8 +61,18 @@ func (f *fakeStore) GetFlow(_ context.Context, name string) (*flowpipev1.Flow, e
 	return f.flow, f.err
 }
 
-func (f *fakeStore) ListFlows(context.Context) ([]*flowpipev1.Flow, error) {
-	return f.flows, f.err
+func (f *fakeStore) ListFlows(_ context.Context, pageSize int, token string) ([]*flowpipev1.Flow, string, error) {
+	f.gotPageSize, f.gotToken = pageSize, token
+	return f.flows, f.nextToken, f.err
+}
+
+func (f *fakeStore) ListFlowVersions(_ context.Context, name string) ([]*flowpipev1.FlowVersionSummary, error) {
+	f.gotName = name
+	return f.versions, f.err
+}
+
+func (f *fakeStore) Ping(context.Context) error {
+	return f.pingErr
 }
 
 func (f *fakeStore) DeleteFlow(_ context.Context, name string) error {
@@ -80,9 +100,9 @@ func (f *fakeStore) GetSchema(_ context.Context, id string, v uint32) (*model.Sc
 	return f.schema, f.err
 }
 
-func (f *fakeStore) ListSchemaVersions(_ context.Context, id string) ([]*model.SchemaDefinition, error) {
-	f.gotSchemaID = id
-	return f.schemas, f.err
+func (f *fakeStore) ListSchemaVersions(_ context.Context, id string, pageSize int, token string) ([]*model.SchemaDefinition, string, error) {
+	f.gotSchemaID, f.gotPageSize, f.gotToken = id, pageSize, token
+	return f.schemas, f.nextToken, f.err
 }
 
 func (f *fakeStore) DeleteSchema(_ context.Context, id string) error {
@@ -105,14 +125,14 @@ func TestFlowServerDelegatesToStore(t *testing.T) {
 	srv := NewFlowServer(st)
 
 	spec := validSpec("f")
-	if got, err := srv.CreateFlow(ctx, &flowpipev1.CreateFlowRequest{Spec: spec}); err != nil || got != want || st.gotSpec != spec {
+	if got, err := srv.CreateFlow(ctx, &flowpipev1.CreateFlowRequest{Spec: spec}); err != nil || got != want || st.gotSpec.GetName() != "f" || st.gotSpec == spec {
 		t.Fatalf("CreateFlow = %v, %v (spec passed %v)", got, err, st.gotSpec)
 	}
 
 	// The update spec name is irrelevant: the request name wins.
 	upd := validSpec("ignored")
 	upd.Version = 9
-	if got, err := srv.UpdateFlow(ctx, &flowpipev1.UpdateFlowRequest{Name: "f", Spec: upd}); err != nil || got != want || st.gotName != "f" || st.gotSpec != upd {
+	if got, err := srv.UpdateFlow(ctx, &flowpipev1.UpdateFlowRequest{Name: "f", Spec: upd}); err != nil || got != want || st.gotName != "f" || st.gotSpec.GetName() != "f" || st.gotExpected != nil {
 		t.Fatalf("UpdateFlow = %v, %v", got, err)
 	}
 	if upd.GetName() != "ignored" {
@@ -191,35 +211,56 @@ func TestFlowServerValidatesSpec(t *testing.T) {
 }
 
 func TestErrorMapping(t *testing.T) {
+	ctx := context.Background()
 	cases := []struct {
-		err  error
-		want codes.Code
+		err     error
+		want    codes.Code
+		message string // expected message; "" = the error's own text
 	}{
-		{fmt.Errorf("flow %q %w", "x", store.ErrNotFound), codes.NotFound},
-		{fmt.Errorf("flow %q %w", "x", store.ErrConflict), codes.Aborted},
-		{fmt.Errorf("%w: flow %q", store.ErrInvalidName, ".."), codes.InvalidArgument},
-		{&validate.Error{Field: "name", Message: "bad"}, codes.InvalidArgument},
-		{status.Error(codes.PermissionDenied, "no"), codes.PermissionDenied},
+		{fmt.Errorf("flow %q %w", "x", store.ErrNotFound), codes.NotFound, ""},
+		{fmt.Errorf("flow %q %w", "x", store.ErrConflict), codes.Aborted, ""},
+		{fmt.Errorf("flow %q %w", "x", store.ErrAlreadyExists), codes.AlreadyExists, ""},
+		{fmt.Errorf("%w: schema missing", store.ErrFailedPrecondition), codes.FailedPrecondition, ""},
+		{fmt.Errorf("%w: flow %q", store.ErrInvalidName, ".."), codes.InvalidArgument, ""},
+		{fmt.Errorf("%w: invalid page token", store.ErrInvalidArgument), codes.InvalidArgument, ""},
+		{&validate.Error{Field: "name", Message: "bad"}, codes.InvalidArgument, ""},
+		{fmt.Errorf("get: %w", context.DeadlineExceeded), codes.DeadlineExceeded, "request deadline exceeded"},
+		{context.Canceled, codes.Canceled, "request canceled"},
+		{clientv3.ErrNoAvailableEndpoints, codes.Unavailable, "storage unavailable"},
+		// etcd server errors as the client returns them.
+		{rpctypes.ErrNoLeader, codes.Unavailable, "storage unavailable"},
+		{rpctypes.ErrTimeout, codes.Unavailable, "storage unavailable"},
+		{status.Error(codes.Unavailable, "dial tcp 10.0.0.1:2379: connection refused"), codes.Unavailable, "storage unavailable"},
+		{status.Error(codes.DeadlineExceeded, "etcd deadline"), codes.DeadlineExceeded, "request deadline exceeded"},
+		{status.Error(codes.Canceled, "etcd canceled"), codes.Canceled, "request canceled"},
+		// Anything else is Internal with a generic message: no leaking of
+		// etcd details (e.g. its own InvalidArgument for an oversized txn).
+		{rpctypes.ErrTooManyOps, codes.Internal, "internal error"},
+		{status.Error(codes.PermissionDenied, "etcd auth"), codes.Internal, "internal error"},
+		{errBoom, codes.Internal, "internal error"},
 	}
 	for _, tc := range cases {
-		if got := status.Code(toStatus(tc.err)); got != tc.want {
-			t.Errorf("toStatus(%v) = %v, want %v", tc.err, got, tc.want)
+		got := toStatus(ctx, tc.err)
+		st, _ := status.FromError(got)
+		want := tc.message
+		if want == "" {
+			want = tc.err.Error()
+		}
+		if st.Code() != tc.want || st.Message() != want {
+			t.Errorf("toStatus(%v) = %v %q, want %v %q", tc.err, st.Code(), st.Message(), tc.want, want)
 		}
 	}
-	if toStatus(nil) != nil {
+	if toStatus(ctx, nil) != nil {
 		t.Error("toStatus(nil) != nil")
-	}
-	if err := toStatus(errBoom); err != errBoom {
-		t.Errorf("unknown errors must pass through unchanged, got %v", err)
 	}
 
 	// End to end through the service.
 	srv := NewFlowServer(&fakeStore{err: fmt.Errorf("flow %q %w", "x", store.ErrNotFound)})
-	if _, err := srv.UpdateFlow(context.Background(), &flowpipev1.UpdateFlowRequest{Name: "x", Spec: validSpec("x")}); status.Code(err) != codes.NotFound {
+	if _, err := srv.UpdateFlow(ctx, &flowpipev1.UpdateFlowRequest{Name: "x", Spec: validSpec("x")}); status.Code(err) != codes.NotFound {
 		t.Errorf("UpdateFlow on a missing flow: got %v, want NotFound", err)
 	}
 	srv = NewFlowServer(&fakeStore{err: fmt.Errorf("flow %q %w", "x", store.ErrConflict)})
-	if _, err := srv.RollbackFlow(context.Background(), &flowpipev1.RollbackFlowRequest{Name: "x", Version: 1}); status.Code(err) != codes.Aborted {
+	if _, err := srv.RollbackFlow(ctx, &flowpipev1.RollbackFlowRequest{Name: "x", Version: 1}); status.Code(err) != codes.Aborted {
 		t.Errorf("RollbackFlow conflict: got %v, want Aborted", err)
 	}
 }
@@ -230,9 +271,13 @@ func TestFlowServerListFlowsSummarises(t *testing.T) {
 		nil, // skipped
 		{Name: "b"},
 	}}
-	resp, err := NewFlowServer(st).ListFlows(context.Background(), &flowpipev1.ListFlowsRequest{})
+	st.nextToken = "next"
+	resp, err := NewFlowServer(st).ListFlows(context.Background(), &flowpipev1.ListFlowsRequest{PageToken: "tok"})
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
+	}
+	if resp.NextPageToken != "next" || st.gotToken != "tok" || st.gotPageSize != defaultPageSize {
+		t.Fatalf("pagination: next=%q token=%q size=%d", resp.NextPageToken, st.gotToken, st.gotPageSize)
 	}
 	if len(resp.Flows) != 2 {
 		t.Fatalf("expected 2 summaries, got %d", len(resp.Flows))
@@ -246,14 +291,17 @@ func TestFlowServerPropagatesErrors(t *testing.T) {
 	ctx := context.Background()
 	srv := NewFlowServer(&fakeStore{err: errBoom})
 
-	if _, err := srv.ListFlows(ctx, &flowpipev1.ListFlowsRequest{}); !errors.Is(err, errBoom) {
-		t.Errorf("ListFlows: %v", err)
-	}
-	if _, err := srv.DeleteFlow(ctx, &flowpipev1.DeleteFlowRequest{Name: "x"}); !errors.Is(err, errBoom) {
-		t.Errorf("DeleteFlow: %v", err)
-	}
-	if _, err := srv.GetFlow(ctx, &flowpipev1.GetFlowRequest{Name: "x"}); !errors.Is(err, errBoom) {
-		t.Errorf("GetFlow: %v", err)
+	// Unknown store errors surface as Internal without their detail.
+	calls := map[string]error{}
+	_, calls["ListFlows"] = srv.ListFlows(ctx, &flowpipev1.ListFlowsRequest{})
+	_, calls["DeleteFlow"] = srv.DeleteFlow(ctx, &flowpipev1.DeleteFlowRequest{Name: "x"})
+	_, calls["GetFlow"] = srv.GetFlow(ctx, &flowpipev1.GetFlowRequest{Name: "x"})
+	_, calls["ListFlowVersions"] = srv.ListFlowVersions(ctx, &flowpipev1.ListFlowVersionsRequest{Name: "x"})
+	_, calls["GetFlowStatus"] = srv.GetFlowStatus(ctx, &flowpipev1.GetFlowStatusRequest{Name: "x"})
+	for rpc, err := range calls {
+		if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "boom") {
+			t.Errorf("%s: %v", rpc, err)
+		}
 	}
 }
 
@@ -295,10 +343,15 @@ func TestSchemaRegistryServer(t *testing.T) {
 		t.Fatalf("GetSchema = %v, %v", got, err)
 	}
 
-	list, err := srv.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{SchemaId: "orders"})
+	st.nextToken = "more"
+	list, err := srv.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{SchemaId: "orders", PageSize: 5000, PageToken: "t"})
 	if err != nil || len(list.Schemas) != 2 || list.Schemas[0].GetSchemaId() != "orders" || list.Schemas[1] != nil {
 		t.Fatalf("ListSchemaVersions = %v, %v", list, err)
 	}
+	if list.NextPageToken != "more" || st.gotPageSize != maxPageSize || st.gotToken != "t" {
+		t.Fatalf("pagination: next=%q size=%d token=%q", list.NextPageToken, st.gotPageSize, st.gotToken)
+	}
+	st.nextToken = ""
 
 	if _, err := srv.DeleteSchema(ctx, &flowpipev1.DeleteSchemaRequest{SchemaId: "orders"}); err != nil {
 		t.Fatalf("DeleteSchema: %v", err)
@@ -317,17 +370,15 @@ func TestSchemaRegistryServerPropagatesErrors(t *testing.T) {
 	srv := NewSchemaRegistryServer(&fakeStore{err: errBoom})
 
 	in := &flowpipev1.SchemaDefinition{SchemaId: "x", Format: flowpipev1.InMemorySchemaFormat_IN_MEMORY_SCHEMA_FORMAT_JSON, RawSchema: []byte(`{}`)}
-	if _, err := srv.CreateSchema(ctx, &flowpipev1.CreateSchemaRequest{Schema: in}); !errors.Is(err, errBoom) {
-		t.Errorf("CreateSchema: %v", err)
-	}
-	if _, err := srv.GetSchema(ctx, &flowpipev1.GetSchemaRequest{SchemaId: "x"}); !errors.Is(err, errBoom) {
-		t.Errorf("GetSchema: %v", err)
-	}
-	if _, err := srv.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{SchemaId: "x"}); !errors.Is(err, errBoom) {
-		t.Errorf("ListSchemaVersions: %v", err)
-	}
-	if _, err := srv.DeleteSchema(ctx, &flowpipev1.DeleteSchemaRequest{SchemaId: "x"}); !errors.Is(err, errBoom) {
-		t.Errorf("DeleteSchema: %v", err)
+	calls := map[string]error{}
+	_, calls["CreateSchema"] = srv.CreateSchema(ctx, &flowpipev1.CreateSchemaRequest{Schema: in})
+	_, calls["GetSchema"] = srv.GetSchema(ctx, &flowpipev1.GetSchemaRequest{SchemaId: "x"})
+	_, calls["ListSchemaVersions"] = srv.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{SchemaId: "x"})
+	_, calls["DeleteSchema"] = srv.DeleteSchema(ctx, &flowpipev1.DeleteSchemaRequest{SchemaId: "x"})
+	for rpc, err := range calls {
+		if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "boom") {
+			t.Errorf("%s: %v", rpc, err)
+		}
 	}
 }
 
@@ -363,5 +414,74 @@ func TestSchemaRegistryServerRejectsInvalidRequests(t *testing.T) {
 	// Ids used by the sample flows stay valid.
 	if _, err := srv.GetSchema(ctx, &flowpipev1.GetSchemaRequest{SchemaId: "trade_normalized"}); err != nil {
 		t.Errorf("GetSchema(trade_normalized): %v", err)
+	}
+}
+
+// The stored spec is the normalized one that was validated, not the raw
+// request (which must not be mutated).
+func TestFlowServerStoresNormalizedSpec(t *testing.T) {
+	ctx := context.Background()
+	st := &fakeStore{flow: &flowpipev1.Flow{Name: "f"}}
+	srv := NewFlowServer(st)
+
+	q := "q"
+	raw := &flowpipev1.FlowSpec{
+		Name:   "f",
+		Queues: []*flowpipev1.QueueSpec{{Name: q}}, // capacity defaulted by normalize
+		Stages: []*flowpipev1.StageSpec{
+			{Name: "z-src", Type: "noop", Threads: 1, OutputQueue: &q},
+			{Name: "a-sink", Type: "noop", Threads: 1, InputQueue: &q},
+		},
+	}
+	check := func(label string) {
+		t.Helper()
+		if st.gotSpec.GetQueues()[0].GetCapacity() != 128 || st.gotSpec.GetStages()[0].GetName() != "a-sink" {
+			t.Fatalf("%s stored a non-normalized spec: %v", label, st.gotSpec)
+		}
+		if raw.Queues[0].Capacity != 0 || raw.Stages[0].Name != "z-src" {
+			t.Fatalf("%s mutated the request spec: %v", label, raw)
+		}
+	}
+
+	if _, err := srv.CreateFlow(ctx, &flowpipev1.CreateFlowRequest{Spec: raw}); err != nil {
+		t.Fatalf("CreateFlow: %v", err)
+	}
+	check("CreateFlow")
+
+	expected := uint64(4)
+	if _, err := srv.UpdateFlow(ctx, &flowpipev1.UpdateFlowRequest{Name: "f", Spec: raw, ExpectedVersion: &expected}); err != nil {
+		t.Fatalf("UpdateFlow: %v", err)
+	}
+	check("UpdateFlow")
+	if st.gotExpected == nil || *st.gotExpected != 4 {
+		t.Fatalf("expected_version not passed to the store: %v", st.gotExpected)
+	}
+}
+
+func TestFlowServerListFlowVersions(t *testing.T) {
+	ctx := context.Background()
+	versions := []*flowpipev1.FlowVersionSummary{{Version: 2}, {Version: 1, Active: true}}
+	st := &fakeStore{versions: versions}
+	srv := NewFlowServer(st)
+
+	resp, err := srv.ListFlowVersions(ctx, &flowpipev1.ListFlowVersionsRequest{Name: "f"})
+	if err != nil || len(resp.Versions) != 2 || !resp.Versions[1].Active || st.gotName != "f" {
+		t.Fatalf("ListFlowVersions = %v, %v", resp, err)
+	}
+	if _, err := srv.ListFlowVersions(ctx, &flowpipev1.ListFlowVersionsRequest{Name: ".."}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid name: %v", err)
+	}
+	st.err = fmt.Errorf("flow %q %w", "g", store.ErrNotFound)
+	if _, err := srv.ListFlowVersions(ctx, &flowpipev1.ListFlowVersionsRequest{Name: "g"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("missing flow: %v", err)
+	}
+}
+
+func TestPageSize(t *testing.T) {
+	cases := map[uint32]int{0: defaultPageSize, 1: 1, 100: 100, 1000: 1000, 1001: maxPageSize, 1 << 31: maxPageSize}
+	for in, want := range cases {
+		if got := pageSize(in); got != want {
+			t.Errorf("pageSize(%d) = %d, want %d", in, got, want)
+		}
 	}
 }

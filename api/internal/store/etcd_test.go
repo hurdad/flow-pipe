@@ -63,7 +63,7 @@ func TestFlowLifecycle(t *testing.T) {
 		t.Fatalf("unexpected created flow: %+v", created)
 	}
 
-	updated, err := st.UpdateFlow(ctx, "orders", spec("ignored", "q1", "q2"))
+	updated, err := st.UpdateFlow(ctx, "orders", spec("ignored", "q1", "q2"), nil)
 	if err != nil {
 		t.Fatalf("UpdateFlow: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestFlowLifecycle(t *testing.T) {
 		t.Fatalf("CreateFlow orders-archive: %v", err)
 	}
 
-	flows, err := st.ListFlows(ctx)
+	flows, _, err := st.ListFlows(ctx, 0, "")
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestCreateFlowValidation(t *testing.T) {
 	if _, err := st.CreateFlow(ctx, &flowpipev1.FlowSpec{}); err == nil {
 		t.Fatal("expected error for empty name")
 	}
-	if _, err := st.UpdateFlow(ctx, "x", nil); err == nil {
+	if _, err := st.UpdateFlow(ctx, "x", nil, nil); err == nil {
 		t.Fatal("expected error for nil update spec")
 	}
 }
@@ -201,7 +201,7 @@ func TestFlowCorruptData(t *testing.T) {
 	if _, err := st.CreateFlow(ctx, spec("good")); err != nil {
 		t.Fatalf("CreateFlow good: %v", err)
 	}
-	flows, err := st.ListFlows(ctx)
+	flows, _, err := st.ListFlows(ctx, 0, "")
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestFlowStoreErrorsFromEtcd(t *testing.T) {
 	if _, err := st.GetFlow(ctx, "x"); err == nil {
 		t.Error("GetFlow: expected error")
 	}
-	if _, err := st.ListFlows(ctx); err == nil {
+	if _, _, err := st.ListFlows(ctx, 0, ""); err == nil {
 		t.Error("ListFlows: expected error")
 	}
 	if err := st.DeleteFlow(ctx, "x"); err == nil {
@@ -230,29 +230,32 @@ func TestFlowStoreErrorsFromEtcd(t *testing.T) {
 	if _, err := st.RollbackFlow(ctx, "x", 1); err == nil {
 		t.Error("RollbackFlow: expected error")
 	}
-	// Status is optional: a read failure is reported as "no status".
-	if status, err := st.GetFlowStatus(ctx, "x"); status != nil || err != nil {
-		t.Errorf("GetFlowStatus: expected (nil, nil), got (%v, %v)", status, err)
+	// Read failures are reported, not mistaken for "no status yet".
+	if status, err := st.GetFlowStatus(ctx, "x"); status != nil || err == nil {
+		t.Errorf("GetFlowStatus: expected an error, got (%v, %v)", status, err)
+	}
+	if _, err := st.ListFlowVersions(ctx, "x"); err == nil {
+		t.Error("ListFlowVersions: expected error")
+	}
+	if err := st.Ping(ctx); err == nil {
+		t.Error("Ping: expected error")
 	}
 }
 
-func TestKeyHelpers(t *testing.T) {
+func TestKeyLayout(t *testing.T) {
+	// The controller reads these keys; the layout is part of the contract.
 	cases := map[string]string{
-		FlowRoot("f"):              "/flowpipe/flows/f",
-		FlowMetaKey("f"):           "/flowpipe/flows/f/meta",
-		FlowActiveKey("f"):         "/flowpipe/flows/f/active",
-		FlowStatusKey("f"):         "/flowpipe/flows/f/status",
-		FlowVersionSpecKey("f", 7): "/flowpipe/flows/f/versions/7/spec",
-		FlowVersionsPrefix("f"):    "/flowpipe/flows/f/versions/",
+		flowPrefix("f"):          "/flowpipe/flows/f",
+		activeKey("f"):           "/flowpipe/flows/f/active",
+		statusKey("f"):           "/flowpipe/flows/f/status",
+		versionSpecKey("f", 7):   "/flowpipe/flows/f/versions/7/spec",
+		versionsPrefix("f"):      "/flowpipe/flows/f/versions/",
+		schemaActiveKey("s"):     "/flowpipe/schemas/s/active",
+		schemaVersionKey("s", 3): "/flowpipe/schemas/s/versions/3",
 	}
 	for got, want := range cases {
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
-	}
-	// The exported helpers and the store's internal layout must agree.
-	if FlowActiveKey("f") != activeKey("f") || FlowStatusKey("f") != statusKey("f") ||
-		FlowVersionSpecKey("f", 7) != versionSpecKey("f", 7) {
-		t.Error("exported key helpers disagree with the store's key layout")
 	}
 }

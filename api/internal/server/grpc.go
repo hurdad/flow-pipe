@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -13,6 +14,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/hurdad/flow-pipe/api/internal/config"
@@ -26,10 +29,24 @@ type GRPCServer struct {
 	addr   string
 	server *grpc.Server
 	lis    net.Listener
+
+	// health serves grpc.health.v1; watchHealth keeps it in step with etcd.
+	health     *health.Server
+	checker    store.HealthChecker
+	stopHealth chan struct{}
+	stopOnce   sync.Once
 }
 
+// Health checking of the backing store: how often, and how long one check
+// may take before etcd counts as unreachable.
+var (
+	healthCheckInterval = 5 * time.Second
+	healthCheckTimeout  = time.Second
+)
+
 func NewGRPCServer(cfg config.Config, store store.Store) (*GRPCServer, error) {
-	if err := ensureAPIKeyConfigured(cfg); err != nil {
+	auth, err := newAuthenticator(cfg)
+	if err != nil {
 		return nil, err
 	}
 	if err := ensureGRPCServerTLSConfigured(cfg); err != nil {
@@ -58,10 +75,10 @@ func NewGRPCServer(cfg config.Config, store store.Store) (*GRPCServer, error) {
 
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(
-			apiKeyUnaryInterceptor(cfg),
+			auth.unaryInterceptor(),
 			unaryTracingInterceptor(tracer, requestCount, latency),
 		),
-		grpc.ChainStreamInterceptor(apiKeyStreamInterceptor(cfg)),
+		grpc.ChainStreamInterceptor(auth.streamInterceptor()),
 	}
 	// Load TLS material before opening the listener, so a bad cert does not
 	// leave the port bound.
@@ -83,17 +100,63 @@ func NewGRPCServer(cfg config.Config, store store.Store) (*GRPCServer, error) {
 	flowpipev1.RegisterFlowServiceServer(grpcServer, flowServer)
 	flowpipev1.RegisterSchemaRegistryServiceServer(grpcServer, schemaRegistryServer)
 
+	// Standard gRPC health service, for Kubernetes gRPC probes and load
+	// balancers. NOT_SERVING until the first etcd check passes.
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, healthServer)
+
 	reflection.Register(grpcServer)
 
 	return &GRPCServer{
-		addr:   cfg.GRPCAddr,
-		server: grpcServer,
-		lis:    lis,
+		addr:       cfg.GRPCAddr,
+		server:     grpcServer,
+		lis:        lis,
+		health:     healthServer,
+		checker:    store,
+		stopHealth: make(chan struct{}),
 	}, nil
 }
 
 func (g *GRPCServer) Run() error {
+	go g.watchHealth()
 	return g.server.Serve(g.lis)
+}
+
+// servedServices are reported individually by the health service, besides
+// the overall ("") status.
+var servedServices = []string{
+	flowpipev1.FlowService_ServiceDesc.ServiceName,
+	flowpipev1.SchemaRegistryService_ServiceDesc.ServiceName,
+}
+
+// watchHealth checks etcd now and then every healthCheckInterval until
+// shutdown, publishing SERVING or NOT_SERVING.
+func (g *GRPCServer) watchHealth() {
+	ticker := time.NewTicker(healthCheckInterval)
+	defer ticker.Stop()
+	for {
+		g.checkHealth()
+		select {
+		case <-g.stopHealth:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// checkHealth pings etcd with a short timeout and updates the health status.
+func (g *GRPCServer) checkHealth() {
+	ctx, cancel := context.WithTimeout(context.Background(), healthCheckTimeout)
+	defer cancel()
+	st := healthpb.HealthCheckResponse_SERVING
+	if err := g.checker.Ping(ctx); err != nil {
+		st = healthpb.HealthCheckResponse_NOT_SERVING
+	}
+	g.health.SetServingStatus("", st)
+	for _, svc := range servedServices {
+		g.health.SetServingStatus(svc, st)
+	}
 }
 
 // shutdownTimeout bounds graceful shutdown of both servers; connections still
@@ -107,6 +170,11 @@ func (g *GRPCServer) Shutdown() {
 // shutdown drains in-flight RPCs for up to timeout, then force-closes: a
 // client holding a stream open must not block process exit forever.
 func (g *GRPCServer) shutdown(timeout time.Duration) {
+	// Report NOT_SERVING (and stop updating) first, so health watchers see
+	// the server going away before connections drain.
+	g.stopOnce.Do(func() { close(g.stopHealth) })
+	g.health.Shutdown()
+
 	done := make(chan struct{})
 	go func() {
 		g.server.GracefulStop()

@@ -42,7 +42,7 @@ func TestReflectionRequiresAPIKey(t *testing.T) {
 		GRPCAddr:    freeAddr(t),
 		HTTPAddr:    freeAddr(t),
 		AuthEnabled: true,
-		APIKey:      "secret",
+		APIKeys:     []string{"secret"},
 	}
 	startServer(t, cfg, newMemStore())
 
@@ -96,7 +96,7 @@ func TestGRPCShutdownIsBounded(t *testing.T) {
 
 // A request that never finishes must not block HTTP shutdown forever.
 func TestHTTPShutdownIsBounded(t *testing.T) {
-	h, err := NewHTTPServer(config.Config{GRPCAddr: freeAddr(t), HTTPAddr: freeAddr(t)})
+	h, err := NewHTTPServer(config.Config{GRPCAddr: freeAddr(t), HTTPAddr: freeAddr(t)}, newMemStore())
 	if err != nil {
 		t.Fatalf("NewHTTPServer: %v", err)
 	}
@@ -139,7 +139,8 @@ func TestHTTPShutdownIsBounded(t *testing.T) {
 
 func TestStreamInterceptorAuthDisabled(t *testing.T) {
 	called := false
-	err := apiKeyStreamInterceptor(config.Config{})(nil, nil, &grpc.StreamServerInfo{},
+	off, _ := newAuthenticator(config.Config{})
+	err := off.streamInterceptor()(nil, nil, &grpc.StreamServerInfo{},
 		func(interface{}, grpc.ServerStream) error { called = true; return nil })
 	if err != nil || !called {
 		t.Fatalf("stream interceptor with auth disabled: called=%v err=%v", called, err)

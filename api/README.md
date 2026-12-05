@@ -198,7 +198,9 @@ The API can be configured using **environment variables** or **CLI flags**. Envi
 | `FLOW_GRPC_ADDR` | gRPC listen address | `:9090` |
 | `ETCD_ENDPOINTS` | Comma-separated etcd endpoints | `http://127.0.0.1:2379` |
 | `FLOW_AUTH_ENABLED` | Enable API authentication checks | `false` |
-| `FLOW_API_KEY` | Shared API key for API authentication | (empty) |
+| `FLOW_API_KEY` | Accepted API key(s), comma-separated (several keys allow rotation) | (empty) |
+| `FLOW_API_KEY_FILE` | File of further accepted keys (one per line or comma-separated, `#` comments) | (empty) |
+| `FLOW_API_MAX_FLOW_VERSIONS` | Versions kept per flow; the oldest non-active ones are pruned after each create/update (`0` = unlimited) | `50` |
 | `FLOW_HTTP_TLS_ENABLED` | Enable TLS for the HTTP server | `false` |
 | `FLOW_HTTP_TLS_CERT` | Path to HTTP TLS certificate | (empty) |
 | `FLOW_HTTP_TLS_KEY` | Path to HTTP TLS private key | (empty) |
@@ -215,7 +217,9 @@ The API can be configured using **environment variables** or **CLI flags**. Envi
 | `-grpc-addr` | gRPC listen address |
 | `-etcd` | Comma-separated etcd endpoints |
 | `-auth-enabled` | Enable API authentication |
-| `-api-key` | Shared API key for API authentication |
+| `-api-key` | Accepted API key(s), comma-separated |
+| `-api-key-file` | File of accepted API keys |
+| `-max-flow-versions` | Versions kept per flow (`0` = unlimited) |
 | `-http-tls-enabled` | Enable TLS for the HTTP server |
 | `-http-tls-cert` | Path to HTTP TLS certificate |
 | `-http-tls-key` | Path to HTTP TLS private key |
@@ -239,7 +243,16 @@ Authorization: Bearer <api-key>
 ```
 
 Enable authentication by setting `FLOW_AUTH_ENABLED=true` and providing
-`FLOW_API_KEY`, or passing `-auth-enabled` and `-api-key` flags.
+`FLOW_API_KEY` and/or `FLOW_API_KEY_FILE`, or passing `-auth-enabled` and
+`-api-key` / `-api-key-file` flags. Any configured key is accepted, so a key
+can be rotated without downtime: add the new key, move clients over, then
+remove the old one. With authentication disabled the API logs a warning at
+startup.
+
+Health endpoints never require a key: `GET /healthz` (liveness, always 200)
+and `GET /readyz` (200 when etcd answers within 1s, else 503) on the HTTP
+port, and the standard `grpc.health.v1.Health` service on the gRPC port
+(`NOT_SERVING` while etcd is unreachable).
 
 ---
 

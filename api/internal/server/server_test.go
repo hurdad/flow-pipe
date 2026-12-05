@@ -31,6 +31,7 @@ import (
 
 	"github.com/hurdad/flow-pipe/api/internal/config"
 	"github.com/hurdad/flow-pipe/api/internal/model"
+	"github.com/hurdad/flow-pipe/api/internal/store"
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 )
 
@@ -42,6 +43,19 @@ type memStore struct {
 	mu      sync.Mutex
 	flows   map[string]*flowpipev1.Flow
 	schemas map[string][]*model.SchemaDefinition
+	pingErr error
+}
+
+func (m *memStore) Ping(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pingErr
+}
+
+func (m *memStore) setPingErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pingErr = err
 }
 
 func newMemStore() *memStore {
@@ -59,7 +73,7 @@ func (m *memStore) CreateFlow(_ context.Context, s *flowpipev1.FlowSpec) (*flowp
 	return f, nil
 }
 
-func (m *memStore) UpdateFlow(_ context.Context, name string, s *flowpipev1.FlowSpec) (*flowpipev1.Flow, error) {
+func (m *memStore) UpdateFlow(_ context.Context, name string, s *flowpipev1.FlowSpec, _ *uint64) (*flowpipev1.Flow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f := &flowpipev1.Flow{Name: name, Version: 2, Spec: s}
@@ -78,14 +92,24 @@ func (m *memStore) GetFlow(_ context.Context, name string) (*flowpipev1.Flow, er
 	return f, nil
 }
 
-func (m *memStore) ListFlows(context.Context) ([]*flowpipev1.Flow, error) {
+func (m *memStore) ListFlows(context.Context, int, string) ([]*flowpipev1.Flow, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]*flowpipev1.Flow, 0, len(m.flows))
 	for _, f := range m.flows {
 		out = append(out, f)
 	}
-	return out, nil
+	return out, "", nil
+}
+
+func (m *memStore) ListFlowVersions(_ context.Context, name string) ([]*flowpipev1.FlowVersionSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.flows[name]
+	if !ok {
+		return nil, fmt.Errorf("flow %q not found", name)
+	}
+	return []*flowpipev1.FlowVersionSummary{{Version: f.Version, Active: true}}, nil
 }
 
 func (m *memStore) DeleteFlow(_ context.Context, name string) error {
@@ -119,13 +143,13 @@ func (m *memStore) GetSchema(_ context.Context, id string, v uint32) (*model.Sch
 			return s, nil
 		}
 	}
-	return nil, status.Error(codes.NotFound, "schema not found")
+	return nil, fmt.Errorf("schema %q %w", id, store.ErrNotFound)
 }
 
-func (m *memStore) ListSchemaVersions(_ context.Context, id string) ([]*model.SchemaDefinition, error) {
+func (m *memStore) ListSchemaVersions(_ context.Context, id string, _ int, _ string) ([]*model.SchemaDefinition, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.schemas[id], nil
+	return m.schemas[id], "", nil
 }
 
 func (m *memStore) DeleteSchema(_ context.Context, id string) error {
@@ -271,7 +295,8 @@ func TestServerEndToEndWithAuth(t *testing.T) {
 		GRPCAddr:    freeAddr(t),
 		HTTPAddr:    freeAddr(t),
 		AuthEnabled: true,
-		APIKey:      "secret",
+		// Two keys, as during a rotation: either one is accepted.
+		APIKeys: []string{"old-secret", "secret"},
 	}
 	st := newMemStore()
 	startServer(t, cfg, st)
@@ -312,8 +337,11 @@ func TestServerEndToEndWithAuth(t *testing.T) {
 	}
 
 	// A plain store error surfaces as a 5xx through the gateway.
-	if code, _ := doHTTP(t, client, http.MethodGet, base+"/v1/flows/missing", "secret", ""); code < 500 {
-		t.Fatalf("missing flow: got %d, want 5xx", code)
+	if code, body := doHTTP(t, client, http.MethodGet, base+"/v1/flows/missing", "secret", ""); code < 500 || strings.Contains(body, "missing") {
+		t.Fatalf("missing flow: got %d %s, want a generic 5xx", code, body)
+	}
+	if code, body := doHTTP(t, client, http.MethodGet, base+"/v1/flows/orders/versions", "old-secret", ""); code != http.StatusOK || !strings.Contains(body, `"active":true`) {
+		t.Fatalf("versions with the second key: %d %s", code, body)
 	}
 	// Request validation surfaces as 400, before reaching the store.
 	if code, body := doHTTP(t, client, http.MethodPost, base+"/v1/flows", "secret", `{"name":"orders"}`); code != http.StatusBadRequest {
@@ -476,11 +504,14 @@ func TestNewErrors(t *testing.T) {
 	if _, err := NewHTTPServer(config.Config{
 		GRPCAddr: freeAddr(t), GRPCTLSEnabled: true,
 		GRPCTLSCertFile: missing, GRPCTLSServerName: "x",
-	}); err == nil || !strings.Contains(err.Error(), "grpc tls config") {
+	}, st); err == nil || !strings.Contains(err.Error(), "grpc tls config") {
 		t.Errorf("unreadable gateway client cert: %v", err)
 	}
-	if _, err := NewHTTPServer(config.Config{AuthEnabled: true}); err == nil {
+	if _, err := NewHTTPServer(config.Config{AuthEnabled: true}, st); err == nil {
 		t.Error("NewHTTPServer: expected auth error")
+	}
+	if _, err := NewHTTPServer(config.Config{AuthEnabled: true, APIKeyFile: missing}, st); err == nil || !strings.Contains(err.Error(), "api key file") {
+		t.Errorf("unreadable api key file: %v", err)
 	}
 }
 
@@ -512,8 +543,10 @@ func TestEnsureTLSConfigured(t *testing.T) {
 		checkErr(t, "grpc", ensureGRPCServerTLSConfigured(tc.cfg), tc.want)
 	}
 
-	checkErr(t, "auth", ensureAPIKeyConfigured(config.Config{AuthEnabled: true, APIKey: "  "}), "api key is empty")
-	checkErr(t, "auth", ensureAPIKeyConfigured(config.Config{AuthEnabled: true, APIKey: "k"}), "")
+	_, err := newAuthenticator(config.Config{AuthEnabled: true, APIKeys: []string{"  "}})
+	checkErr(t, "auth", err, "api key is empty")
+	_, err = newAuthenticator(config.Config{AuthEnabled: true, APIKeys: []string{"k"}})
+	checkErr(t, "auth", err, "")
 }
 
 func checkErr(t *testing.T, label string, err error, want string) {
@@ -555,14 +588,18 @@ func TestParseBearerToken(t *testing.T) {
 
 func TestAuthDisabledPassesThrough(t *testing.T) {
 	called := false
-	_, err := apiKeyUnaryInterceptor(config.Config{})(context.Background(), nil, &grpc.UnaryServerInfo{},
+	off, err := newAuthenticator(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = off.unaryInterceptor()(context.Background(), nil, &grpc.UnaryServerInfo{},
 		func(context.Context, interface{}) (interface{}, error) { called = true; return nil, nil })
 	if err != nil || !called {
 		t.Fatalf("interceptor with auth disabled: called=%v err=%v", called, err)
 	}
 
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
-	if h := apiKeyHTTPMiddleware(config.Config{}, next); fmt.Sprintf("%p", h) != fmt.Sprintf("%p", next) {
+	if h := off.httpMiddleware(next); fmt.Sprintf("%p", h) != fmt.Sprintf("%p", next) {
 		t.Fatal("HTTP middleware with auth disabled should return the next handler unchanged")
 	}
 }

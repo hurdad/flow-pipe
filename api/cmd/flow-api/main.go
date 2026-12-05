@@ -62,6 +62,7 @@ func run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	defer st.Close()
+	st.SetMaxFlowVersions(cfg.MaxFlowVersions)
 
 	// --------------------------------------------------
 	// Create API server (gRPC + HTTP)

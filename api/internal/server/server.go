@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/hurdad/flow-pipe/api/internal/config"
 	"github.com/hurdad/flow-pipe/api/internal/store"
@@ -14,12 +15,15 @@ type Server struct {
 }
 
 func New(cfg config.Config, store store.Store) (*Server, error) {
+	if !cfg.AuthEnabled {
+		slog.Warn("API authentication is DISABLED: every gRPC and HTTP request is accepted without an API key; set FLOW_AUTH_ENABLED=true and FLOW_API_KEY or FLOW_API_KEY_FILE")
+	}
 	grpcSrv, err := NewGRPCServer(cfg, store)
 	if err != nil {
 		return nil, fmt.Errorf("grpc server: %w", err)
 	}
 
-	httpSrv, err := NewHTTPServer(cfg)
+	httpSrv, err := NewHTTPServer(cfg, store)
 	if err != nil {
 		// Release the gRPC listener opened above; Run will never serve it.
 		_ = grpcSrv.lis.Close()

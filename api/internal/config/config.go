@@ -26,8 +26,19 @@ type Config struct {
 	// AuthEnabled toggles API authentication checks.
 	AuthEnabled bool
 
-	// APIKey is the shared token used for API key authentication.
-	APIKey string
+	// APIKeys are the accepted API keys (FLOW_API_KEY, comma-separated). Any
+	// of them authenticates, so keys can be rotated without downtime: add
+	// the new key, move clients over, then remove the old one.
+	APIKeys []string
+
+	// APIKeyFile names a file of further accepted keys (one per line or
+	// comma-separated; blank lines and lines starting with '#' are ignored),
+	// so keys need not be passed in the environment. Read at startup.
+	APIKeyFile string
+
+	// MaxFlowVersions caps the versions kept per flow; older versions are
+	// pruned after each create/update (never the active one). 0 = unlimited.
+	MaxFlowVersions int
 
 	// HTTPTLSEnabled toggles TLS for the HTTP (grpc-gateway) server.
 	HTTPTLSEnabled bool

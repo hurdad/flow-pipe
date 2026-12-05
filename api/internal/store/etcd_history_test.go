@@ -20,13 +20,13 @@ func TestRollbackThenUpdateKeepsHistory(t *testing.T) {
 	if _, err := st.CreateFlow(ctx, spec("orders", "v1")); err != nil {
 		t.Fatalf("CreateFlow: %v", err)
 	}
-	if _, err := st.UpdateFlow(ctx, "orders", spec("orders", "v2")); err != nil {
+	if _, err := st.UpdateFlow(ctx, "orders", spec("orders", "v2"), nil); err != nil {
 		t.Fatalf("UpdateFlow: %v", err)
 	}
 	if _, err := st.RollbackFlow(ctx, "orders", 1); err != nil {
 		t.Fatalf("RollbackFlow: %v", err)
 	}
-	v3, err := st.UpdateFlow(ctx, "orders", spec("orders", "v3"))
+	v3, err := st.UpdateFlow(ctx, "orders", spec("orders", "v3"), nil)
 	if err != nil {
 		t.Fatalf("UpdateFlow after rollback: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestCreateVersionNeverOverwritesSpec(t *testing.T) {
 	if _, err := st.cli.Put(ctx, versionSpecKey("f", 2), "x"); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	updated, err := st.UpdateFlow(ctx, "f", spec("f", "q"))
+	updated, err := st.UpdateFlow(ctx, "f", spec("f", "q"), nil)
 	if err != nil || updated.Version != 3 {
 		t.Fatalf("UpdateFlow = %+v, %v; want version 3", updated, err)
 	}
@@ -76,7 +76,7 @@ func TestUpdateMissingFlowIsNotFound(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
 
-	if _, err := st.UpdateFlow(ctx, "nope", spec("nope")); !errors.Is(err, ErrNotFound) {
+	if _, err := st.UpdateFlow(ctx, "nope", spec("nope"), nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("UpdateFlow on a missing flow: got %v, want ErrNotFound", err)
 	}
 	if _, err := st.GetFlow(ctx, "nope"); !errors.Is(err, ErrNotFound) {
@@ -103,7 +103,7 @@ func TestRollbackCompareFailures(t *testing.T) {
 	if _, err := st.CreateFlow(ctx, spec("f", "q")); err != nil {
 		t.Fatalf("CreateFlow: %v", err)
 	}
-	if _, err := st.UpdateFlow(ctx, "f", spec("f", "q")); err != nil {
+	if _, err := st.UpdateFlow(ctx, "f", spec("f", "q"), nil); err != nil {
 		t.Fatalf("UpdateFlow: %v", err)
 	}
 
@@ -141,7 +141,7 @@ func TestUpdateConflict(t *testing.T) {
 	}
 	createRaceHook = func() { _, _ = st.cli.Put(ctx, activeKey("f"), "1") }
 	defer func() { createRaceHook = nil }()
-	if _, err := st.UpdateFlow(ctx, "f", spec("f", "q")); !errors.Is(err, ErrConflict) {
+	if _, err := st.UpdateFlow(ctx, "f", spec("f", "q"), nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("UpdateFlow with a racing writer: got %v, want ErrConflict", err)
 	}
 }
@@ -163,11 +163,12 @@ func TestStoreRejectsUnsafeNames(t *testing.T) {
 			"DeleteSchema": st.DeleteSchema(ctx, name),
 		}
 		_, checks["GetFlow"] = st.GetFlow(ctx, name)
-		_, checks["UpdateFlow"] = st.UpdateFlow(ctx, name, spec(name))
+		_, checks["UpdateFlow"] = st.UpdateFlow(ctx, name, spec(name), nil)
 		_, checks["GetFlowStatus"] = st.GetFlowStatus(ctx, name)
 		_, checks["RollbackFlow"] = st.RollbackFlow(ctx, name, 1)
 		_, checks["GetSchema"] = st.GetSchema(ctx, name, 1)
-		_, checks["ListSchemaVersions"] = st.ListSchemaVersions(ctx, name)
+		_, _, checks["ListSchemaVersions"] = st.ListSchemaVersions(ctx, name, 0, "")
+		_, checks["ListFlowVersions"] = st.ListFlowVersions(ctx, name)
 		_, checks["CreateSchema"] = st.CreateSchema(ctx, jsonSchema(name))
 		if name != "" {
 			_, checks["CreateFlow"] = st.CreateFlow(ctx, spec(name))
@@ -202,7 +203,7 @@ func TestListFlowsSummaries(t *testing.T) {
 			t.Fatalf("CreateFlow %s: %v", name, err)
 		}
 	}
-	if _, err := st.UpdateFlow(ctx, "flow-000", spec("flow-000", "q", "r")); err != nil {
+	if _, err := st.UpdateFlow(ctx, "flow-000", spec("flow-000", "q", "r"), nil); err != nil {
 		t.Fatalf("UpdateFlow: %v", err)
 	}
 	statusBytes, _ := proto.Marshal(&flowpipev1.FlowStatus{State: flowpipev1.FlowState_FLOW_STATE_RUNNING})
@@ -210,7 +211,7 @@ func TestListFlowsSummaries(t *testing.T) {
 		t.Fatalf("put status: %v", err)
 	}
 
-	flows, err := st.ListFlows(ctx)
+	flows, _, err := st.ListFlows(ctx, 0, "")
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}

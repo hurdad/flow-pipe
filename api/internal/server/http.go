@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/hurdad/flow-pipe/api/internal/config"
 	"github.com/hurdad/flow-pipe/api/internal/observability"
+	"github.com/hurdad/flow-pipe/api/internal/store"
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 )
 
@@ -28,15 +30,19 @@ type HTTPServer struct {
 	tlsKeyFile  string
 }
 
-func NewHTTPServer(cfg config.Config) (*HTTPServer, error) {
-	if err := ensureAPIKeyConfigured(cfg); err != nil {
+// NewHTTPServer builds the grpc-gateway HTTP server. Besides the API it
+// serves unauthenticated probes: GET /healthz (liveness, always 200) and
+// GET /readyz (200 while etcd answers within readyTimeout, else 503).
+func NewHTTPServer(cfg config.Config, checker store.HealthChecker) (*HTTPServer, error) {
+	auth, err := newAuthenticator(cfg)
+	if err != nil {
 		return nil, err
 	}
 	if err := ensureHTTPServerTLSConfigured(cfg); err != nil {
 		return nil, err
 	}
 
-	mux := runtime.NewServeMux()
+	mux := runtime.NewServeMux(runtime.WithMiddlewares(recordRoute))
 
 	ctx := context.Background()
 	opts := []grpc.DialOption{}
@@ -88,10 +94,27 @@ func NewHTTPServer(cfg config.Config) (*HTTPServer, error) {
 
 	tracer := observability.Tracer("flow-api/http")
 
-	handler := apiKeyHTTPMiddleware(cfg, mux)
+	// Probes bypass auth: kubelet cannot send the API key.
+	root := http.NewServeMux()
+	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		setRoute(r.Context(), "/healthz")
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	root.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		setRoute(r.Context(), "/readyz")
+		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+		defer cancel()
+		if err := checker.Ping(ctx); err != nil {
+			http.Error(w, "etcd unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	root.Handle("/", auth.httpMiddleware(mux))
+
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
-		Handler: httpMiddleware(handler, tracer, requestCount, latency),
+		Handler: httpMiddleware(root, tracer, requestCount, latency),
 		// Bound slow or idle clients (Slowloris): header reads and keep-alive
 		// idling. No Read/WriteTimeout, which would cap legitimate bodies.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -128,9 +151,41 @@ func (h *HTTPServer) shutdown(timeout time.Duration) {
 	}
 }
 
+// readyTimeout bounds the etcd check behind /readyz.
+const readyTimeout = time.Second
+
+// unmatchedRoute labels requests that matched no API route (unknown paths)
+// or never reached the router (rejected by auth). Labelling metrics with the
+// raw path instead would let any client create unbounded label values.
+const unmatchedRoute = "unmatched"
+
+// routeKey carries a *string through the request context: httpMiddleware
+// creates it, and the router (recordRoute) or a probe handler fills it in.
+type routeKey struct{}
+
+func setRoute(ctx context.Context, route string) {
+	if p, ok := ctx.Value(routeKey{}).(*string); ok {
+		*p = route
+	}
+}
+
+// recordRoute is a gateway middleware: it runs after route matching, when the
+// request context holds the matched path template (e.g.
+// "/v1/flows/{name=*}").
+func recordRoute(next runtime.HandlerFunc) runtime.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request, params map[string]string) {
+		if pat, ok := runtime.HTTPPattern(r.Context()); ok {
+			setRoute(r.Context(), pat.String())
+		}
+		next(w, r, params)
+	}
+}
+
 func httpMiddleware(next http.Handler, tracer trace.Tracer, counter metric.Int64Counter, latency metric.Float64Histogram) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, span := tracer.Start(r.Context(), r.Method+" "+r.URL.Path)
+		route := unmatchedRoute
+		ctx := context.WithValue(r.Context(), routeKey{}, &route)
+		ctx, span := tracer.Start(ctx, r.Method)
 		start := time.Now()
 
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -138,13 +193,14 @@ func httpMiddleware(next http.Handler, tracer trace.Tracer, counter metric.Int64
 
 		attributes := []attribute.KeyValue{
 			attribute.String("http.method", r.Method),
-			attribute.String("http.route", r.URL.Path),
+			attribute.String("http.route", route),
 			attribute.Int("http.status_code", recorder.status),
 		}
 
 		duration := float64(time.Since(start).Milliseconds())
 		counter.Add(ctx, 1, metric.WithAttributes(attributes...))
 		latency.Record(ctx, duration, metric.WithAttributes(attributes...))
+		span.SetName(r.Method + " " + route)
 		span.SetAttributes(attributes...)
 		if recorder.status >= http.StatusInternalServerError {
 			span.SetStatus(codes.Error, http.StatusText(recorder.status))

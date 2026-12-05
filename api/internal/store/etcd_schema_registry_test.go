@@ -63,7 +63,7 @@ func TestSchemaRegistryLifecycle(t *testing.T) {
 		t.Fatalf("expected active version 2, got %d", active.Version)
 	}
 
-	versions, err := store.ListSchemaVersions(ctx, "orders")
+	versions, _, err := store.ListSchemaVersions(ctx, "orders", 0, "")
 	if err != nil {
 		t.Fatalf("list schema versions: %v", err)
 	}

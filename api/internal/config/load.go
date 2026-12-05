@@ -2,6 +2,9 @@ package config
 
 import "flag"
 
+// DefaultMaxFlowVersions is the default per-flow version retention.
+const DefaultMaxFlowVersions = 50
+
 // Load parses flags + env vars and returns a Config.
 func Load() Config {
 	var (
@@ -56,7 +59,19 @@ func Load() Config {
 		apiKey = flag.String(
 			"api-key",
 			envOrDefault("FLOW_API_KEY", ""),
-			"shared API key for authentication",
+			"accepted API key(s) for authentication, comma-separated",
+		)
+
+		apiKeyFile = flag.String(
+			"api-key-file",
+			envOrDefault("FLOW_API_KEY_FILE", ""),
+			"file of accepted API keys (one per line or comma-separated)",
+		)
+
+		maxFlowVersions = flag.Int(
+			"max-flow-versions",
+			envIntOrDefault("FLOW_API_MAX_FLOW_VERSIONS", DefaultMaxFlowVersions),
+			"versions kept per flow; older ones are pruned (0 = unlimited)",
 		)
 
 		httpTLSEnabled = flag.Bool(
@@ -113,7 +128,9 @@ func Load() Config {
 		ObservabilityEnabled: *observabilityEnabled,
 		LogLevel:             *logLevel,
 		AuthEnabled:          *authEnabled,
-		APIKey:               *apiKey,
+		APIKeys:              SplitKeys(*apiKey),
+		APIKeyFile:           *apiKeyFile,
+		MaxFlowVersions:      *maxFlowVersions,
 		HTTPTLSEnabled:       *httpTLSEnabled,
 		HTTPTLSCertFile:      *httpTLSCertFile,
 		HTTPTLSKeyFile:       *httpTLSKeyFile,

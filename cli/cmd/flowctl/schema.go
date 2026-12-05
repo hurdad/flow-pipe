@@ -7,10 +7,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	flowpipev1 "github.com/hurdad/flow-pipe/gen/go/flowpipe/v1"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
 )
 
 var schemaCmd = &cobra.Command{
@@ -19,8 +19,6 @@ var schemaCmd = &cobra.Command{
 }
 
 var (
-	schemaCreateAPIAddr  string
-	schemaCreateTimeout  time.Duration
 	schemaCreateFormat   string
 	schemaCreateFilePath string
 )
@@ -30,7 +28,6 @@ var schemaCreateCmd = &cobra.Command{
 	Short: "Create a new schema version",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		schemaID := args[0]
 		format, err := parseQueueSchemaFormat(schemaCreateFormat)
 		if err != nil {
 			return err
@@ -41,132 +38,95 @@ var schemaCreateCmd = &cobra.Command{
 			return err
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), schemaCreateTimeout)
-		defer cancel()
-
-		conn, err := dialAPI(ctx, schemaCreateAPIAddr)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
-		client := flowpipev1.NewSchemaRegistryServiceClient(conn)
-		resp, err := client.CreateSchema(ctx, &flowpipev1.CreateSchemaRequest{
-			Schema: &flowpipev1.SchemaDefinition{
-				SchemaId:  schemaID,
-				Format:    format,
-				RawSchema: payload,
-			},
+		return withClient(func(ctx context.Context, conn *grpc.ClientConn) error {
+			resp, err := flowpipev1.NewSchemaRegistryServiceClient(conn).CreateSchema(ctx, &flowpipev1.CreateSchemaRequest{
+				Schema: &flowpipev1.SchemaDefinition{
+					SchemaId:  args[0],
+					Format:    format,
+					RawSchema: payload,
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("create schema: %w", err)
+			}
+			return writeProto(cmd, resp)
 		})
-		if err != nil {
-			return fmt.Errorf("create schema: %w", err)
-		}
-
-		return writeProto(cmd, resp)
 	},
 }
-
-var (
-	schemaGetAPIAddr string
-	schemaGetTimeout time.Duration
-)
 
 var schemaGetCmd = &cobra.Command{
 	Use:   "get <schema-id> <version>",
 	Short: "Get a schema version",
 	Args:  cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		schemaID := args[0]
 		version, err := parseSchemaVersion(args[1])
 		if err != nil {
 			return err
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), schemaGetTimeout)
-		defer cancel()
-
-		conn, err := dialAPI(ctx, schemaGetAPIAddr)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
-		client := flowpipev1.NewSchemaRegistryServiceClient(conn)
-		resp, err := client.GetSchema(ctx, &flowpipev1.GetSchemaRequest{
-			SchemaId: schemaID,
-			Version:  version,
+		return withClient(func(ctx context.Context, conn *grpc.ClientConn) error {
+			resp, err := flowpipev1.NewSchemaRegistryServiceClient(conn).GetSchema(ctx, &flowpipev1.GetSchemaRequest{
+				SchemaId: args[0],
+				Version:  version,
+			})
+			if err != nil {
+				return fmt.Errorf("get schema: %w", err)
+			}
+			return writeProto(cmd, resp)
 		})
-		if err != nil {
-			return fmt.Errorf("get schema: %w", err)
-		}
-
-		return writeProto(cmd, resp)
 	},
 }
-
-var (
-	schemaListAPIAddr string
-	schemaListTimeout time.Duration
-)
 
 var schemaListCmd = &cobra.Command{
 	Use:   "list <schema-id>",
 	Short: "List schema versions",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		schemaID := args[0]
+		return withClient(func(ctx context.Context, conn *grpc.ClientConn) error {
+			client := flowpipev1.NewSchemaRegistryServiceClient(conn)
 
-		ctx, cancel := context.WithTimeout(context.Background(), schemaListTimeout)
-		defer cancel()
-
-		conn, err := dialAPI(ctx, schemaListAPIAddr)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
-		client := flowpipev1.NewSchemaRegistryServiceClient(conn)
-		resp, err := client.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{
-			SchemaId: schemaID,
+			// Fetch every page and print them as one response.
+			all := &flowpipev1.ListSchemaVersionsResponse{}
+			token := ""
+			for page := 0; ; page++ {
+				if page == maxListPages {
+					return fmt.Errorf("list schema versions: more than %d pages", maxListPages)
+				}
+				resp, err := client.ListSchemaVersions(ctx, &flowpipev1.ListSchemaVersionsRequest{
+					SchemaId:  args[0],
+					PageToken: token,
+				})
+				if err != nil {
+					return fmt.Errorf("list schema versions: %w", err)
+				}
+				all.Schemas = append(all.Schemas, resp.GetSchemas()...)
+				if resp.GetNextPageToken() == "" {
+					break
+				}
+				if resp.GetNextPageToken() == token {
+					return fmt.Errorf("list schema versions: server repeated page token")
+				}
+				token = resp.GetNextPageToken()
+			}
+			return writeProto(cmd, all)
 		})
-		if err != nil {
-			return fmt.Errorf("list schema versions: %w", err)
-		}
-
-		return writeProto(cmd, resp)
 	},
 }
 
-var (
-	schemaDeleteAPIAddr string
-	schemaDeleteTimeout time.Duration
-)
-
 var schemaDeleteCmd = &cobra.Command{
 	Use:   "delete <schema-id>",
-	Short: "Delete all schema versions",
+	Short: "Delete all schema versions (refused while a flow uses the schema)",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		schemaID := args[0]
-
-		ctx, cancel := context.WithTimeout(context.Background(), schemaDeleteTimeout)
-		defer cancel()
-
-		conn, err := dialAPI(ctx, schemaDeleteAPIAddr)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-
-		client := flowpipev1.NewSchemaRegistryServiceClient(conn)
-		resp, err := client.DeleteSchema(ctx, &flowpipev1.DeleteSchemaRequest{
-			SchemaId: schemaID,
+		return withClient(func(ctx context.Context, conn *grpc.ClientConn) error {
+			resp, err := flowpipev1.NewSchemaRegistryServiceClient(conn).DeleteSchema(ctx, &flowpipev1.DeleteSchemaRequest{
+				SchemaId: args[0],
+			})
+			if err != nil {
+				return fmt.Errorf("delete schema: %w", err)
+			}
+			return writeProto(cmd, resp)
 		})
-		if err != nil {
-			return fmt.Errorf("delete schema: %w", err)
-		}
-
-		return writeProto(cmd, resp)
 	},
 }
 
@@ -220,20 +180,6 @@ func readSchemaPayload(path string) ([]byte, error) {
 
 func init() {
 	schemaCreateCmd.Flags().StringVar(
-		&schemaCreateAPIAddr,
-		"api",
-		"localhost:9090",
-		"flow-pipe API address",
-	)
-
-	schemaCreateCmd.Flags().DurationVar(
-		&schemaCreateTimeout,
-		"timeout",
-		5*time.Second,
-		"API request timeout",
-	)
-
-	schemaCreateCmd.Flags().StringVar(
 		&schemaCreateFormat,
 		"format",
 		"",
@@ -254,48 +200,6 @@ func init() {
 	if err := schemaCreateCmd.MarkFlagRequired("schema-file"); err != nil {
 		panic(err)
 	}
-
-	schemaGetCmd.Flags().StringVar(
-		&schemaGetAPIAddr,
-		"api",
-		"localhost:9090",
-		"flow-pipe API address",
-	)
-
-	schemaGetCmd.Flags().DurationVar(
-		&schemaGetTimeout,
-		"timeout",
-		5*time.Second,
-		"API request timeout",
-	)
-
-	schemaListCmd.Flags().StringVar(
-		&schemaListAPIAddr,
-		"api",
-		"localhost:9090",
-		"flow-pipe API address",
-	)
-
-	schemaListCmd.Flags().DurationVar(
-		&schemaListTimeout,
-		"timeout",
-		5*time.Second,
-		"API request timeout",
-	)
-
-	schemaDeleteCmd.Flags().StringVar(
-		&schemaDeleteAPIAddr,
-		"api",
-		"localhost:9090",
-		"flow-pipe API address",
-	)
-
-	schemaDeleteCmd.Flags().DurationVar(
-		&schemaDeleteTimeout,
-		"timeout",
-		5*time.Second,
-		"API request timeout",
-	)
 
 	schemaCmd.AddCommand(schemaCreateCmd)
 	schemaCmd.AddCommand(schemaGetCmd)

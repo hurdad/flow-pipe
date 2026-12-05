@@ -42,14 +42,18 @@ func dialAPI(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
-	if strings.TrimSpace(apiKey) != "" {
+	key, err := resolveAPIKey()
+	if err != nil {
+		return nil, err
+	}
+	if key != "" {
 		if !grpcTLSEnabled {
 			// The key is sent in clear text; allowed (e.g. port-forward to a
 			// local cluster) but worth flagging.
 			fmt.Fprintln(warnOut, "warning: sending API key over an unencrypted connection; enable TLS (--grpc-tls-enabled) to protect it")
 		}
 		opts = append(opts, grpc.WithPerRPCCredentials(apiKeyCredentials{
-			token:                    formatBearerToken(apiKey),
+			token:                    formatBearerToken(key),
 			requireTransportSecurity: grpcTLSEnabled,
 		}))
 	}
@@ -64,6 +68,41 @@ func dialAPI(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 	}
 
 	return conn, nil
+}
+
+// resolveAPIKey returns the API key from --api-key / FLOW_API_KEY or, when
+// that is empty, the first non-blank, non-comment line of --api-key-file /
+// FLOW_API_KEY_FILE. A file keeps the key out of argv and shell history.
+func resolveAPIKey() (string, error) {
+	if key := strings.TrimSpace(apiKey); key != "" {
+		return key, nil
+	}
+	if apiKeyFile == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(apiKeyFile)
+	if err != nil {
+		return "", fmt.Errorf("read api key file: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			return line, nil
+		}
+	}
+	return "", fmt.Errorf("api key file %s contains no key", apiKeyFile)
+}
+
+// withClient dials the API at --api with a --timeout deadline and runs fn.
+func withClient(fn func(ctx context.Context, conn *grpc.ClientConn) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	conn, err := dialAPI(ctx, apiAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return fn(ctx, conn)
 }
 
 type apiKeyCredentials struct {

@@ -73,8 +73,8 @@ func TestGetCommand(t *testing.T) {
 	addr, cleanup := startFlowService(t, svc)
 	defer cleanup()
 
-	getAPIAddr = addr
-	getTimeout = time.Second
+	apiAddr = addr
+	requestTimeout = time.Second
 
 	if err := getCmd.RunE(getCmd, []string{"flow-one"}); err != nil {
 		t.Fatalf("getCmd.RunE: %v", err)
@@ -90,8 +90,8 @@ func TestListCommand(t *testing.T) {
 	addr, cleanup := startFlowService(t, svc)
 	defer cleanup()
 
-	listAPIAddr = addr
-	listTimeout = time.Second
+	apiAddr = addr
+	requestTimeout = time.Second
 
 	if err := listCmd.RunE(listCmd, []string{}); err != nil {
 		t.Fatalf("listCmd.RunE: %v", err)
@@ -107,8 +107,8 @@ func TestStatusCommand(t *testing.T) {
 	addr, cleanup := startFlowService(t, svc)
 	defer cleanup()
 
-	statusAPIAddr = addr
-	statusTimeout = time.Second
+	apiAddr = addr
+	requestTimeout = time.Second
 
 	if err := statusCmd.RunE(statusCmd, []string{"flow-two"}); err != nil {
 		t.Fatalf("statusCmd.RunE: %v", err)
@@ -124,8 +124,8 @@ func TestRollbackCommand(t *testing.T) {
 	addr, cleanup := startFlowService(t, svc)
 	defer cleanup()
 
-	rollbackAPIAddr = addr
-	rollbackTimeout = time.Second
+	apiAddr = addr
+	requestTimeout = time.Second
 	rollbackVersion = 3
 
 	if err := rollbackCmd.RunE(rollbackCmd, []string{"flow-three"}); err != nil {

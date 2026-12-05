@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,9 @@ import (
 
 type EtcdStore struct {
 	cli *clientv3.Client
+
+	// maxFlowVersions caps the versions kept per flow; 0 keeps every version.
+	maxFlowVersions int
 }
 
 func NewEtcd(endpoints []string) (*EtcdStore, error) {
@@ -33,8 +38,25 @@ func NewEtcd(endpoints []string) (*EtcdStore, error) {
 	return &EtcdStore{cli: cli}, nil
 }
 
+// SetMaxFlowVersions sets how many versions are kept per flow (0 =
+// unlimited). After each successful create/update the oldest versions beyond
+// the limit are pruned; the active version is never pruned.
+func (s *EtcdStore) SetMaxFlowVersions(n int) {
+	s.maxFlowVersions = max(n, 0)
+}
+
 func (s *EtcdStore) Close() error {
 	return s.cli.Close()
+}
+
+// healthKey is read (never written) by Ping.
+const healthKey = "/flowpipe/health"
+
+// Ping reports whether etcd can serve a linearizable read, which needs a
+// quorum with a leader: a reachable member without one is not healthy.
+func (s *EtcdStore) Ping(ctx context.Context) error {
+	_, err := s.cli.Get(ctx, healthKey, clientv3.WithCountOnly())
+	return err
 }
 
 // ============================================================
@@ -70,8 +92,9 @@ func statusKey(name string) string {
 }
 
 // Test hooks, nil in production: run between the read and the CAS txn of
-// createNewVersion / RollbackFlow so tests can force a lost race.
-var createRaceHook, rollbackRaceHook func()
+// createNewVersion / RollbackFlow / DeleteSchema so tests can force a lost
+// race.
+var createRaceHook, rollbackRaceHook, deleteSchemaRaceHook func()
 
 // versionsPrefix is the prefix under which every version spec of a flow lives.
 func versionsPrefix(name string) string {
@@ -93,10 +116,34 @@ func parseVersionSpecKey(name, key string) (uint64, bool) {
 	return v, err == nil
 }
 
+// flowNameFromActiveKey returns the flow name of a /flowpipe/flows/<name>/active
+// key; ok is false for any other key.
+func flowNameFromActiveKey(key string) (string, bool) {
+	rest, found := strings.CutPrefix(key, rootPrefix+"/")
+	if !found {
+		return "", false
+	}
+	name, found := strings.CutSuffix(rest, "/active")
+	if !found || name == "" || strings.Contains(name, "/") {
+		return "", false
+	}
+	return name, true
+}
+
+// maxTxnBatch bounds the operations (or comparisons) of one transaction;
+// etcd rejects transactions above --max-txn-ops (default 128).
+const maxTxnBatch = 100
+
+// maxSchemaRefs bounds the distinct registry schemas one flow may reference:
+// each becomes a comparison in the version-create transaction.
+const maxSchemaRefs = 64
+
 // ============================================================
 // CreateFlow (version starts at 1)
 // ============================================================
 
+// CreateFlow stores the first version of a new flow. A flow that already
+// exists is ErrAlreadyExists: use UpdateFlow to add a version.
 func (s *EtcdStore) CreateFlow(
 	ctx context.Context,
 	spec *flowpipev1.FlowSpec,
@@ -109,19 +156,21 @@ func (s *EtcdStore) CreateFlow(
 		return nil, err
 	}
 
-	// Creating a flow that already exists adds a new version (historic
-	// behaviour, kept for compatibility).
-	return s.createNewVersion(ctx, spec.Name, spec, false)
+	return s.createNewVersion(ctx, spec.Name, spec, false, nil)
 }
 
 // ============================================================
 // UpdateFlow (creates new version)
 // ============================================================
 
+// UpdateFlow stores spec as a new version of an existing flow and makes it
+// active. When expectedVersion is non-nil the update only succeeds while it
+// is still the active version (ErrConflict otherwise).
 func (s *EtcdStore) UpdateFlow(
 	ctx context.Context,
 	name string,
 	spec *flowpipev1.FlowSpec,
+	expectedVersion *uint64,
 ) (*flowpipev1.Flow, error) {
 
 	if spec == nil {
@@ -133,7 +182,47 @@ func (s *EtcdStore) UpdateFlow(
 	spec.Name = name
 
 	// Update never creates a flow: a missing flow is ErrNotFound.
-	return s.createNewVersion(ctx, name, spec, true)
+	return s.createNewVersion(ctx, name, spec, true, expectedVersion)
+}
+
+// schemaRef is a registry schema a flow's queue depends on.
+type schemaRef struct {
+	queue    string
+	schemaID string
+	version  uint32 // 0 = the schema's active version
+	key      string // etcd key that must exist
+}
+
+// schemaRefs returns the registry schemas spec references, one per distinct
+// key. Queues whose schema names an external registry (registry_url) are not
+// checked: this registry is not authoritative for them.
+func schemaRefs(spec *flowpipev1.FlowSpec) []schemaRef {
+	var refs []schemaRef
+	seen := map[string]bool{}
+	for _, q := range spec.GetQueues() {
+		sc := q.GetSchema()
+		if sc == nil || sc.GetSchemaId() == "" || sc.GetRegistryUrl() != "" {
+			continue
+		}
+		ref := schemaRef{queue: q.GetName(), schemaID: sc.GetSchemaId(), version: sc.GetVersion()}
+		if ref.version == 0 {
+			ref.key = schemaActiveKey(ref.schemaID)
+		} else {
+			ref.key = schemaVersionKey(ref.schemaID, ref.version)
+		}
+		if !seen[ref.key] {
+			seen[ref.key] = true
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+func (r schemaRef) String() string {
+	if r.version == 0 {
+		return fmt.Sprintf("queue %q references schema %q, which is not in the schema registry", r.queue, r.schemaID)
+	}
+	return fmt.Sprintf("queue %q references schema %q version %d, which is not in the schema registry", r.queue, r.schemaID, r.version)
 }
 
 // ============================================================
@@ -144,8 +233,14 @@ func (s *EtcdStore) createNewVersion(
 	ctx context.Context,
 	name string,
 	spec *flowpipev1.FlowSpec,
-	mustExist bool,
+	isUpdate bool,
+	expectedVersion *uint64,
 ) (*flowpipev1.Flow, error) {
+
+	refs := schemaRefs(spec)
+	if len(refs) > maxSchemaRefs {
+		return nil, fmt.Errorf("%w: flow references %d registry schemas, more than the maximum of %d", ErrInvalidArgument, len(refs), maxSchemaRefs)
+	}
 
 	resp, err := s.cli.Get(ctx, activeKey(name))
 	if err != nil {
@@ -162,8 +257,14 @@ func (s *EtcdStore) createNewVersion(
 		if err != nil {
 			return nil, fmt.Errorf("invalid active version")
 		}
-	} else if mustExist {
+		if !isUpdate {
+			return nil, fmt.Errorf("flow %q %w (use update to add a version)", name, ErrAlreadyExists)
+		}
+	} else if isUpdate {
 		return nil, fmt.Errorf("flow %q %w", name, ErrNotFound)
+	}
+	if expectedVersion != nil && *expectedVersion != activeVersion {
+		return nil, versionMismatch(name, activeVersion, *expectedVersion)
 	}
 
 	// The next version is one past the highest version ever written, not
@@ -173,10 +274,12 @@ func (s *EtcdStore) createNewVersion(
 	if err != nil {
 		return nil, err
 	}
+	existing := make([]uint64, 0, len(versions.Kvs)+1)
 	maxVersion := activeVersion
 	for _, kv := range versions.Kvs {
-		if v, ok := parseVersionSpecKey(name, string(kv.Key)); ok && v > maxVersion {
-			maxVersion = v
+		if v, ok := parseVersionSpecKey(name, string(kv.Key)); ok {
+			existing = append(existing, v)
+			maxVersion = max(maxVersion, v)
 		}
 	}
 	nextVersion := maxVersion + 1
@@ -193,21 +296,41 @@ func (s *EtcdStore) createNewVersion(
 	}
 
 	specKey := versionSpecKey(name, nextVersion)
-	res, err := s.cli.Txn(ctx).If(
-		// Nobody moved (or deleted) the active pointer since we read it...
+	cmps := []clientv3.Cmp{
+		// Nobody moved (or deleted) the active pointer since we read it,
+		// which also makes the expected_version check above atomic...
 		clientv3.Compare(clientv3.ModRevision(activeKey(name)), "=", activeModRev),
 		// ...and versions are immutable: never overwrite an existing one.
 		clientv3.Compare(clientv3.CreateRevision(specKey), "=", 0),
-	).Then(
+	}
+	// Every referenced schema still exists when the version is written, so a
+	// concurrent DeleteSchema cannot slip in between check and write.
+	elseOps := []clientv3.Op{clientv3.OpGet(activeKey(name))}
+	for _, r := range refs {
+		cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(r.key), ">", 0))
+		elseOps = append(elseOps, clientv3.OpGet(r.key, clientv3.WithCountOnly()))
+	}
+	res, err := s.cli.Txn(ctx).If(cmps...).Then(
 		clientv3.OpPut(specKey, string(specBytes)),
 		clientv3.OpPut(activeKey(name), strconv.FormatUint(nextVersion, 10)),
-	).Commit()
+	).Else(elseOps...).Commit()
 	if err != nil {
 		return nil, err
 	}
 	if !res.Succeeded {
+		// A missing schema is the caller's to fix, so report it first.
+		for i, r := range refs {
+			if res.Responses[i+1].GetResponseRange().GetCount() == 0 {
+				return nil, fmt.Errorf("%w: %s", ErrFailedPrecondition, r)
+			}
+		}
+		if !isUpdate && len(res.Responses[0].GetResponseRange().GetKvs()) > 0 {
+			return nil, fmt.Errorf("flow %q %w (created concurrently)", name, ErrAlreadyExists)
+		}
 		return nil, fmt.Errorf("flow %q %w", name, ErrConflict)
 	}
+
+	s.pruneVersions(ctx, name, nextVersion, append(existing, nextVersion))
 
 	return &flowpipev1.Flow{
 		Name:    name,
@@ -215,6 +338,49 @@ func (s *EtcdStore) createNewVersion(
 		Spec:    spec,
 		Status:  nil,
 	}, nil
+}
+
+// versionMismatch is the ErrConflict for a failed expected_version check.
+func versionMismatch(name string, active, expected uint64) error {
+	return fmt.Errorf("flow %q active version is %d, not the expected %d: %w", name, active, expected, ErrConflict)
+}
+
+// pruneVersions deletes the oldest versions of a flow beyond
+// maxFlowVersions, right after active (the newest) was written. It never
+// deletes active, and only deletes while active is still the active version,
+// so a concurrent rollback to an old version cannot have its target removed.
+// Failures are logged, not returned: the new version is already committed and
+// the next create/update prunes again.
+func (s *EtcdStore) pruneVersions(ctx context.Context, name string, active uint64, versions []uint64) {
+	if s.maxFlowVersions <= 0 || len(versions) <= s.maxFlowVersions {
+		return
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	excess := len(versions) - s.maxFlowVersions
+	var doomed []uint64
+	for _, v := range versions {
+		if len(doomed) == excess {
+			break
+		}
+		if v != active {
+			doomed = append(doomed, v)
+		}
+	}
+	for start := 0; start < len(doomed); start += maxTxnBatch {
+		batch := doomed[start:min(start+maxTxnBatch, len(doomed))]
+		ops := make([]clientv3.Op, 0, len(batch))
+		for _, v := range batch {
+			ops = append(ops, clientv3.OpDelete(versionSpecKey(name, v)))
+		}
+		res, err := s.cli.Txn(ctx).If(
+			clientv3.Compare(clientv3.Value(activeKey(name)), "=", strconv.FormatUint(active, 10)),
+		).Then(ops...).Commit()
+		if err != nil || !res.Succeeded {
+			slog.WarnContext(ctx, "flow version pruning skipped",
+				slog.String("flow_name", name), slog.Any("error", err))
+			return
+		}
+	}
 }
 
 // ============================================================
@@ -256,13 +422,11 @@ func (s *EtcdStore) GetFlow(
 		return nil, err
 	}
 
-	status, _ := s.GetFlowStatus(ctx, name)
-
 	return &flowpipev1.Flow{
 		Name:    name,
 		Version: version,
 		Spec:    &spec,
-		Status:  status,
+		Status:  s.optionalStatus(ctx, name),
 	}, nil
 }
 
@@ -274,44 +438,96 @@ func (s *EtcdStore) GetFlow(
 // two Get ops and etcd rejects transactions above --max-txn-ops (default 128).
 const listFlowsBatch = 50
 
-// ListFlows returns every flow with its name, active version and status. Spec
-// is left nil: callers only need summaries, and decoding every spec (let alone
-// every historic version, as a plain prefix read would) does not scale.
+// listKeysBatch is the number of keys read per range request while scanning
+// for flows.
+const listKeysBatch = 1000
+
+// DefaultPageSize is used when a list request does not set a page size.
+const DefaultPageSize = 100
+
+// ListFlows returns up to pageSize flows (name, active version, status) in
+// key order, starting after pageToken, and the token for the next page ("" on
+// the last page). Spec is left nil: callers only need summaries, and decoding
+// every spec does not scale. Flows with an unusable active pointer are
+// skipped.
 func (s *EtcdStore) ListFlows(
 	ctx context.Context,
-) ([]*flowpipev1.Flow, error) {
+	pageSize int,
+	pageToken string,
+) ([]*flowpipev1.Flow, string, error) {
 
-	// Keys only: finds every flow and every stored version without
-	// transferring any spec bytes.
-	keys, err := s.cli.Get(ctx, rootPrefix+"/", clientv3.WithPrefix(), clientv3.WithKeysOnly())
-	if err != nil {
-		return nil, err
+	if pageSize <= 0 {
+		pageSize = DefaultPageSize
 	}
+	start := rootPrefix + "/"
+	if pageToken != "" {
+		after, err := decodePageToken(pageToken, flowTokenKind)
+		if err == nil {
+			err = checkKeySegment("flow", after)
+		}
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: invalid page token", ErrInvalidArgument)
+		}
+		// '0' is the byte after '/': start past every key of `after`.
+		start = flowPrefix(after) + "0"
+	}
+	end := clientv3.GetPrefixRangeEnd(rootPrefix + "/")
 
-	names := []string{}
-	specKeys := map[string]struct{}{}
-	for _, kv := range keys.Kvs {
-		key := string(kv.Key)
-		switch {
-		case strings.HasSuffix(key, "/spec"):
-			specKeys[key] = struct{}{}
-		case strings.HasSuffix(key, "/active"):
-			name := strings.TrimSuffix(strings.TrimPrefix(key, rootPrefix+"/"), "/active")
-			if !strings.Contains(name, "/") {
+	// One extra flow tells whether another page exists.
+	want := pageSize + 1
+	out := []*flowpipev1.Flow{}
+	var rev int64
+	for len(out) < want {
+		opts := []clientv3.OpOption{clientv3.WithRange(end), clientv3.WithKeysOnly(), clientv3.WithLimit(listKeysBatch)}
+		if rev != 0 {
+			// Keep later key batches consistent with the first one.
+			opts = append(opts, clientv3.WithRev(rev))
+		}
+		keys, err := s.cli.Get(ctx, start, opts...)
+		if err != nil {
+			return nil, "", err
+		}
+		if rev == 0 {
+			rev = keys.Header.Revision
+		}
+
+		var names []string
+		for _, kv := range keys.Kvs {
+			if name, ok := flowNameFromActiveKey(string(kv.Key)); ok {
 				names = append(names, name)
 			}
 		}
+		flows, err := s.flowSummaries(ctx, names, rev, want-len(out))
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, flows...)
+
+		if !keys.More || len(keys.Kvs) == 0 {
+			break
+		}
+		start = string(keys.Kvs[len(keys.Kvs)-1].Key) + "\x00"
 	}
 
+	if len(out) > pageSize {
+		out = out[:pageSize]
+		return out, encodePageToken(flowTokenKind, out[pageSize-1].Name), nil
+	}
+	return out, "", nil
+}
+
+// flowSummaries reads the active version and status of the named flows at
+// revision rev, in batches that respect etcd's txn op limit, and returns at
+// most limit usable ones.
+func (s *EtcdStore) flowSummaries(ctx context.Context, names []string, rev int64, limit int) ([]*flowpipev1.Flow, error) {
 	out := []*flowpipev1.Flow{}
-	for start := 0; start < len(names); start += listFlowsBatch {
+	for start := 0; start < len(names) && len(out) < limit; start += listFlowsBatch {
 		batch := names[start:min(start+listFlowsBatch, len(names))]
 		ops := make([]clientv3.Op, 0, 2*len(batch))
 		for _, name := range batch {
-			// Read at the revision of the key listing for a consistent view.
 			ops = append(ops,
-				clientv3.OpGet(activeKey(name), clientv3.WithRev(keys.Header.Revision)),
-				clientv3.OpGet(statusKey(name), clientv3.WithRev(keys.Header.Revision)),
+				clientv3.OpGet(activeKey(name), clientv3.WithRev(rev)),
+				clientv3.OpGet(statusKey(name), clientv3.WithRev(rev)),
 			)
 		}
 		res, err := s.cli.Txn(ctx).Then(ops...).Commit()
@@ -319,6 +535,9 @@ func (s *EtcdStore) ListFlows(
 			return nil, err
 		}
 
+		// Flows whose active pointer parses; their spec keys are checked next.
+		var cands []*flowpipev1.Flow
+		var specOps []clientv3.Op
 		for i, name := range batch {
 			active := res.Responses[2*i].GetResponseRange().GetKvs()
 			if len(active) == 0 {
@@ -326,10 +545,7 @@ func (s *EtcdStore) ListFlows(
 			}
 			version, err := strconv.ParseUint(string(active[0].Value), 10, 64)
 			if err != nil {
-				continue // unreadable flow: skip, as before
-			}
-			if _, ok := specKeys[versionSpecKey(name, version)]; !ok {
-				continue // dangling active pointer: skip, as before
+				continue // unreadable flow: skip
 			}
 
 			// Status is optional and controller-owned; an undecodable one is
@@ -341,11 +557,72 @@ func (s *EtcdStore) ListFlows(
 					status = st
 				}
 			}
-
-			out = append(out, &flowpipev1.Flow{Name: name, Version: version, Status: status})
+			cands = append(cands, &flowpipev1.Flow{Name: name, Version: version, Status: status})
+			specOps = append(specOps, clientv3.OpGet(versionSpecKey(name, version), clientv3.WithCountOnly(), clientv3.WithRev(rev)))
+		}
+		if len(specOps) == 0 {
+			continue
+		}
+		specRes, err := s.cli.Txn(ctx).Then(specOps...).Commit()
+		if err != nil {
+			return nil, err
+		}
+		for i, flow := range cands {
+			if specRes.Responses[i].GetResponseRange().GetCount() == 0 {
+				continue // dangling active pointer: skip
+			}
+			if len(out) < limit {
+				out = append(out, flow)
+			}
 		}
 	}
+	return out, nil
+}
 
+// ============================================================
+// ListFlowVersions
+// ============================================================
+
+// ListFlowVersions returns every stored version of a flow, newest first, with
+// the active one marked.
+func (s *EtcdStore) ListFlowVersions(
+	ctx context.Context,
+	name string,
+) ([]*flowpipev1.FlowVersionSummary, error) {
+
+	if err := checkKeySegment("flow", name); err != nil {
+		return nil, err
+	}
+
+	// One txn: the active pointer and version list are mutually consistent.
+	res, err := s.cli.Txn(ctx).Then(
+		clientv3.OpGet(activeKey(name)),
+		clientv3.OpGet(versionsPrefix(name), clientv3.WithPrefix(), clientv3.WithKeysOnly()),
+	).Commit()
+	if err != nil {
+		return nil, err
+	}
+	activeKvs := res.Responses[0].GetResponseRange().GetKvs()
+	if len(activeKvs) == 0 {
+		return nil, fmt.Errorf("flow %q %w", name, ErrNotFound)
+	}
+	active, err := strconv.ParseUint(string(activeKvs[0].Value), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid active version")
+	}
+
+	var versions []uint64
+	for _, kv := range res.Responses[1].GetResponseRange().GetKvs() {
+		if v, ok := parseVersionSpecKey(name, string(kv.Key)); ok {
+			versions = append(versions, v)
+		}
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] > versions[j] })
+
+	out := make([]*flowpipev1.FlowVersionSummary, 0, len(versions))
+	for _, v := range versions {
+		out = append(out, &flowpipev1.FlowVersionSummary{Version: v, Active: v == active})
+	}
 	return out, nil
 }
 
@@ -374,6 +651,9 @@ func (s *EtcdStore) DeleteFlow(
 // GetFlowStatus (optional, controller-owned)
 // ============================================================
 
+// GetFlowStatus returns the controller-written status of a flow. A flow that
+// does not exist is ErrNotFound; a flow the controller has not reported on
+// yet has an empty status. Read and decode errors are returned.
 func (s *EtcdStore) GetFlowStatus(
 	ctx context.Context,
 	name string,
@@ -383,17 +663,41 @@ func (s *EtcdStore) GetFlowStatus(
 		return nil, err
 	}
 
-	resp, err := s.cli.Get(ctx, statusKey(name))
-	if err != nil || len(resp.Kvs) == 0 {
-		return nil, nil
+	res, err := s.cli.Txn(ctx).Then(
+		clientv3.OpGet(activeKey(name), clientv3.WithCountOnly()),
+		clientv3.OpGet(statusKey(name)),
+	).Commit()
+	if err != nil {
+		return nil, err
+	}
+	if res.Responses[0].GetResponseRange().GetCount() == 0 {
+		return nil, fmt.Errorf("flow %q %w", name, ErrNotFound)
+	}
+	kvs := res.Responses[1].GetResponseRange().GetKvs()
+	if len(kvs) == 0 {
+		return &flowpipev1.FlowStatus{}, nil
 	}
 
 	var status flowpipev1.FlowStatus
-	if err := proto.Unmarshal(resp.Kvs[0].Value, &status); err != nil {
-		return nil, err
+	if err := proto.Unmarshal(kvs[0].Value, &status); err != nil {
+		return nil, fmt.Errorf("decode status of flow %q: %w", name, err)
 	}
 
 	return &status, nil
+}
+
+// optionalStatus returns a flow's status for embedding in a Flow, or nil when
+// there is none or it cannot be read: the spec is what the caller asked for.
+func (s *EtcdStore) optionalStatus(ctx context.Context, name string) *flowpipev1.FlowStatus {
+	resp, err := s.cli.Get(ctx, statusKey(name))
+	if err != nil || len(resp.Kvs) == 0 {
+		return nil
+	}
+	var status flowpipev1.FlowStatus
+	if proto.Unmarshal(resp.Kvs[0].Value, &status) != nil {
+		return nil
+	}
+	return &status
 }
 
 // ============================================================
@@ -455,12 +759,79 @@ func (s *EtcdStore) RollbackFlow(
 	if err := proto.Unmarshal(res.Responses[1].GetResponseRange().GetKvs()[0].Value, &spec); err != nil {
 		return nil, err
 	}
-	status, _ := s.GetFlowStatus(ctx, name)
 
 	return &flowpipev1.Flow{
 		Name:    name,
 		Version: version,
 		Spec:    &spec,
-		Status:  status,
+		Status:  s.optionalStatus(ctx, name),
 	}, nil
+}
+
+// ============================================================
+// Active specs (schema reference checks)
+// ============================================================
+
+// activeSpecs calls fn with the active spec of every flow, read at revision
+// rev. Flows whose active pointer or spec is unusable are skipped.
+func (s *EtcdStore) activeSpecs(ctx context.Context, rev int64, fn func(*flowpipev1.FlowSpec)) error {
+	start := rootPrefix + "/"
+	end := clientv3.GetPrefixRangeEnd(start)
+	for {
+		keys, err := s.cli.Get(ctx, start, clientv3.WithRange(end), clientv3.WithKeysOnly(),
+			clientv3.WithLimit(listKeysBatch), clientv3.WithRev(rev))
+		if err != nil {
+			return err
+		}
+		var names []string
+		for _, kv := range keys.Kvs {
+			if name, ok := flowNameFromActiveKey(string(kv.Key)); ok {
+				names = append(names, name)
+			}
+		}
+		for i := 0; i < len(names); i += maxTxnBatch {
+			batch := names[i:min(i+maxTxnBatch, len(names))]
+			ops := make([]clientv3.Op, 0, len(batch))
+			for _, name := range batch {
+				ops = append(ops, clientv3.OpGet(activeKey(name), clientv3.WithRev(rev)))
+			}
+			res, err := s.cli.Txn(ctx).Then(ops...).Commit()
+			if err != nil {
+				return err
+			}
+			specOps := make([]clientv3.Op, 0, len(batch))
+			for j, name := range batch {
+				kvs := res.Responses[j].GetResponseRange().GetKvs()
+				if len(kvs) == 0 {
+					continue
+				}
+				v, err := strconv.ParseUint(string(kvs[0].Value), 10, 64)
+				if err != nil {
+					continue
+				}
+				specOps = append(specOps, clientv3.OpGet(versionSpecKey(name, v), clientv3.WithRev(rev)))
+			}
+			if len(specOps) == 0 {
+				continue
+			}
+			specRes, err := s.cli.Txn(ctx).Then(specOps...).Commit()
+			if err != nil {
+				return err
+			}
+			for _, r := range specRes.Responses {
+				kvs := r.GetResponseRange().GetKvs()
+				if len(kvs) == 0 {
+					continue
+				}
+				var spec flowpipev1.FlowSpec
+				if proto.Unmarshal(kvs[0].Value, &spec) == nil {
+					fn(&spec)
+				}
+			}
+		}
+		if !keys.More || len(keys.Kvs) == 0 {
+			return nil
+		}
+		start = string(keys.Kvs[len(keys.Kvs)-1].Key) + "\x00"
+	}
 }

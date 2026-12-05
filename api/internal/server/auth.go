@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -17,15 +18,54 @@ import (
 
 const bearerPrefix = "bearer "
 
-func ensureAPIKeyConfigured(cfg config.Config) error {
-	if !cfg.AuthEnabled {
-		return nil
-	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		return fmt.Errorf("api auth enabled but api key is empty")
-	}
-	return nil
+// authenticator checks bearer API keys. When disabled every request passes.
+type authenticator struct {
+	enabled bool
+	keys    [][]byte
 }
+
+// newAuthenticator resolves the accepted API keys from the inline list
+// (FLOW_API_KEY, comma-separated) and the key file (FLOW_API_KEY_FILE). With
+// auth enabled at least one key is required.
+func newAuthenticator(cfg config.Config) (*authenticator, error) {
+	if !cfg.AuthEnabled {
+		return &authenticator{}, nil
+	}
+	keys := append([]string(nil), cfg.APIKeys...)
+	if cfg.APIKeyFile != "" {
+		data, err := os.ReadFile(cfg.APIKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read api key file: %w", err)
+		}
+		keys = append(keys, config.SplitKeys(string(data))...)
+	}
+	a := &authenticator{enabled: true}
+	for _, k := range keys {
+		if k = strings.TrimSpace(k); k != "" {
+			a.keys = append(a.keys, []byte(k))
+		}
+	}
+	if len(a.keys) == 0 {
+		return nil, fmt.Errorf("api auth enabled but api key is empty")
+	}
+	return a, nil
+}
+
+// matches compares token against every accepted key in constant time, and
+// always checks all of them, so response timing reveals neither how much of
+// a guessed key is correct nor which key matched.
+func (a *authenticator) matches(token string) bool {
+	match := 0
+	for _, k := range a.keys {
+		match |= subtle.ConstantTimeCompare([]byte(token), k)
+	}
+	return match == 1
+}
+
+// healthServicePrefix is the gRPC health service. Kubernetes gRPC probes
+// cannot send credentials, so health checks are exempt from auth; they
+// reveal nothing but serving status.
+const healthServicePrefix = "/grpc.health.v1.Health/"
 
 func ensureHTTPServerTLSConfigured(cfg config.Config) error {
 	if !cfg.HTTPTLSEnabled {
@@ -56,41 +96,38 @@ func ensureGRPCServerTLSConfigured(cfg config.Config) error {
 	return nil
 }
 
-// checkAPIKey enforces the bearer API key carried in gRPC metadata.
-func checkAPIKey(ctx context.Context, key string) error {
+// check enforces the bearer API key carried in gRPC metadata.
+func (a *authenticator) check(ctx context.Context, method string) error {
+	if !a.enabled || strings.HasPrefix(method, healthServicePrefix) {
+		return nil
+	}
 	md, _ := metadata.FromIncomingContext(ctx)
 	token := firstBearerToken(md.Get("authorization"))
 	if token == "" {
 		return status.Error(codes.Unauthenticated, "missing api key")
 	}
-	if !apiKeyMatches(token, key) {
+	if !a.matches(token) {
 		return status.Error(codes.Unauthenticated, "invalid api key")
 	}
 	return nil
 }
 
-func apiKeyUnaryInterceptor(cfg config.Config) grpc.UnaryServerInterceptor {
-	if !cfg.AuthEnabled {
-		return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-			return handler(ctx, req)
-		}
-	}
-
+func (a *authenticator) unaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		if err := checkAPIKey(ctx, cfg.APIKey); err != nil {
+		if err := a.check(ctx, info.FullMethod); err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
 	}
 }
 
-// apiKeyStreamInterceptor applies the same API-key check to streaming RPCs.
+// streamInterceptor applies the same API-key check to streaming RPCs.
 // The flow and schema services are unary-only, but server reflection is a
 // bidi stream: without this, reflection was reachable without a key.
-func apiKeyStreamInterceptor(cfg config.Config) grpc.StreamServerInterceptor {
+func (a *authenticator) streamInterceptor() grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if cfg.AuthEnabled {
-			if err := checkAPIKey(ss.Context(), cfg.APIKey); err != nil {
+		if a.enabled {
+			if err := a.check(ss.Context(), info.FullMethod); err != nil {
 				return err
 			}
 		}
@@ -98,14 +135,16 @@ func apiKeyStreamInterceptor(cfg config.Config) grpc.StreamServerInterceptor {
 	}
 }
 
-func apiKeyHTTPMiddleware(cfg config.Config, next http.Handler) http.Handler {
-	if !cfg.AuthEnabled {
+// httpMiddleware enforces the API key on gateway requests. Health endpoints
+// are routed around it (see NewHTTPServer).
+func (a *authenticator) httpMiddleware(next http.Handler) http.Handler {
+	if !a.enabled {
 		return next
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := firstBearerToken([]string{r.Header.Get("Authorization")})
-		if token == "" || !apiKeyMatches(token, cfg.APIKey) {
+		if token == "" || !a.matches(token) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -133,10 +172,4 @@ func parseBearerToken(value string) string {
 	}
 	token := strings.TrimSpace(value[len(bearerPrefix):])
 	return token
-}
-
-// apiKeyMatches compares in constant time so response timing does not reveal
-// how much of a guessed key is correct.
-func apiKeyMatches(token, key string) bool {
-	return subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
 }

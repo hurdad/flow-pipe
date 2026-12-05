@@ -15,6 +15,14 @@ var (
 	ErrConflict = errors.New("modified concurrently")
 	// ErrInvalidName: a flow name or schema id is unsafe to use in a key.
 	ErrInvalidName = errors.New("invalid name")
+	// ErrAlreadyExists: CreateFlow on a flow that already exists.
+	ErrAlreadyExists = errors.New("already exists")
+	// ErrFailedPrecondition: the request is valid but the stored state does
+	// not allow it (a flow references a schema missing from the registry, or
+	// a schema still referenced by a flow is being deleted).
+	ErrFailedPrecondition = errors.New("failed precondition")
+	// ErrInvalidArgument: a malformed request argument (e.g. page token).
+	ErrInvalidArgument = errors.New("invalid argument")
 )
 
 // checkKeySegment is a last line of defence against names that would escape

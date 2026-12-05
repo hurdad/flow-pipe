@@ -124,6 +124,9 @@ func TestValidateSuccess(t *testing.T) {
 				InputQueue:  strPtr("in"),
 				OutputQueue: strPtr("out"),
 			},
+			// Both ends of every used queue must be wired.
+			{Name: "src", Type: "noop", Threads: 1, OutputQueue: strPtr("in")},
+			{Name: "sink", Type: "noop", Threads: 1, InputQueue: strPtr("out")},
 		},
 	}
 
