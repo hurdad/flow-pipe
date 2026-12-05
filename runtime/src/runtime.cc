@@ -274,6 +274,15 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
     }
   };
 
+  // Payload buffers are allocated inside stage plugins (AllocatePayloadBuffer
+  // is inline), so their shared_ptr control blocks live in plugin code. Drop
+  // every queued payload while the plugins are still loaded; destroying them
+  // after registry_.shutdown() would call into unloaded code.
+  auto release_queues = [&runtime_queues, &queues]() {
+    runtime_queues.clear();
+    queues.clear();
+  };
+
   // ------------------------------------------------------------
   // Wire stages (runtime owns execution)
   // ------------------------------------------------------------
@@ -544,12 +553,14 @@ int Runtime::run(const flowpipe::v1::FlowSpec& spec) {
     stop.request_stop();
     close_runtime_queues();
     join_workers();
+    release_queues();
     registry_.shutdown();
     throw;
   }
 
   FP_LOG_INFO("runtime shutting down");
 
+  release_queues();
   registry_.shutdown();
 
   FP_LOG_INFO("runtime exited cleanly");
