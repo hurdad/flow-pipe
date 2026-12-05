@@ -119,7 +119,12 @@ COPY --from=builder /opt/flow-pipe /opt/flow-pipe
 # Environment
 # ------------------------------------------------------------
 ENV FLOW_PIPE_ROOT=/opt/flow-pipe
+# Plugin directory the runtime resolves stage plugin names in.
 ENV FLOW_PIPE_PLUGIN_PATH=/opt/flow-pipe/plugins
+# Flow specs may only name plugins inside FLOW_PIPE_PLUGIN_PATH, not load an
+# arbitrary absolute path (the controller also sets this on runtime pods).
+# The flows/ examples and tools/e2e-k3s.sh use plugin type names only.
+ENV FLOWPIPE_ALLOW_ABSOLUTE_PLUGIN_PATHS=0
 ENV LD_LIBRARY_PATH=/opt/flow-pipe/lib
 ENV PATH=/opt/flow-pipe/bin:${PATH}
 

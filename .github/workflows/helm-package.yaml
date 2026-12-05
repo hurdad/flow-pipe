@@ -25,6 +25,23 @@ jobs:
         with:
           version: v3.14.4
 
+      # A release vX.Y.Z publishes images tagged X.Y.Z (X.Y.Z-ubuntu26.04 for
+      # the runtime); a chart whose appVersion differs would point
+      # image.tag: "" at images that do not exist.
+      - name: Check appVersion matches the release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          app=$(helm show chart deploy/helm/flow-pipe | sed -n 's/^appVersion:[[:space:]]*//p' | tr -d "\"'")
+          want="${REF_NAME#v}"
+          if [ "$app" != "$want" ]; then
+            echo "::error file=deploy/helm/flow-pipe/Chart.yaml,title=appVersion mismatch::Chart appVersion is '${app}' but the release tag is ${REF_NAME}; set appVersion: \"${want}\" before tagging."
+            exit 1
+          fi
+          echo "appVersion ${app} matches ${REF_NAME}"
+
       - name: Lint chart
         run: helm lint deploy/helm/flow-pipe
 

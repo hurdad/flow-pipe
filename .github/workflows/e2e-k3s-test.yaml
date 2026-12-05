@@ -10,13 +10,20 @@ on:
       - "runtime/**"
       - "controller/**"
       - "api/**"
+      - "tools/**"
+      - "cli/**"
+      - "pkg/**"
+      - "gen/**"
+      - "proto/**"
+      - "stages/**"
 
 permissions:
   contents: read
 
 env:
   IMAGE_NAMESPACE: ghcr.io/${{ github.repository_owner }}
-  IMAGE_TAG: e2e-${{ github.run_id }}-ubuntu24.04
+  # Same OS suffix as the runtime image (runtime/docker/Dockerfile base).
+  IMAGE_TAG: e2e-${{ github.run_id }}-ubuntu26.04
   NAMESPACE: flow-pipe
 
 jobs:
@@ -35,6 +42,9 @@ jobs:
 
       - name: Set up Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          # Same Helm as helm-package.yaml and tools/e2e-k3s.sh.
+          version: v3.14.4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -43,4 +53,14 @@ jobs:
         uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
 
       - name: Run e2e script
-        run: ./tools/e2e-k3s.sh
+        run: |
+          set -o pipefail
+          if ./tools/e2e-k3s.sh 2>&1 | tee e2e.log; then
+            exit 0
+          fi
+          # Job logs need a signed-in GitHub user; annotations are public.
+          # Publish the tail of the script output.
+          out=$(tail -n 60 e2e.log)
+          out=${out//'%'/'%25'}; out=${out//$'\r'/'%0D'}; out=${out//$'\n'/'%0A'}
+          echo "::error title=e2e-k3s.sh failed::${out}"
+          exit 1

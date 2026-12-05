@@ -7,6 +7,12 @@
 # -----------------------------------------------------
 
 BUILD_DIR        := cmake-build
+# Install prefix for `make install`. /opt/flow-pipe matches the Docker images
+# and the runtime's default plugin dir (/opt/flow-pipe/plugins); with another
+# prefix, export FLOW_PIPE_PLUGIN_PATH=$(PREFIX)/plugins.
+PREFIX           ?= /opt/flow-pipe
+# flowctl binary built by `make cli`.
+FLOWCTL          := $(BUILD_DIR)/bin/flowctl
 PROTO_GO_SCRIPT  := tools/gen_go_protos.sh
 
 API_DIR         := api
@@ -31,7 +37,7 @@ GO    ?= go
 	configure \
 	proto proto-go proto-cpp \
 	runtime \
-	api controller \
+	api controller cli \
 	format fmt \
 	lint \
 	install \
@@ -55,10 +61,10 @@ help:
 	@echo "  runtime       Build C++ runtime"
 	@echo "  api           Build Go API"
 	@echo "  controller    Build Go controller"
-	@echo "  cli    	   Build Go flowctl"
+	@echo "  cli           Build flowctl into $(FLOWCTL)"
 	@echo "  format | fmt  Format Go and C++ code"
 	@echo "  lint          Lint Go code"
-	@echo "  install       Install C++ runtime"
+	@echo "  install       Install runtime + plugins into PREFIX ($(PREFIX))"
 	@echo "  clean         Remove build artifacts"
 	@echo ""
 
@@ -76,7 +82,7 @@ submodules:
 
 configure:
 	@echo "==> Configuring C++ build"
-	@$(CMAKE) -S . -B $(BUILD_DIR)
+	@$(CMAKE) -S . -B $(BUILD_DIR) -DCMAKE_INSTALL_PREFIX=$(PREFIX)
 
 # -----------------------------------------------------
 # Protobuf
@@ -102,7 +108,7 @@ runtime: configure
 
 install: configure
 	@echo "==> Installing C++ runtime"
-	@$(CMAKE) --install $(BUILD_DIR)
+	@$(CMAKE) --install $(BUILD_DIR) --prefix $(PREFIX)
 
 # -----------------------------------------------------
 # Go API
@@ -126,7 +132,9 @@ controller: proto-go
 # -----------------------------------------------------
 cli: proto-go
 	@echo "==> Building Flow CLI"
-	@cd $(CLI_DIR) && $(GO) build ./...
+	@mkdir -p $(dir $(FLOWCTL))
+	@cd $(CLI_DIR) && $(GO) build -o $(abspath $(FLOWCTL)) ./cmd/flowctl
+	@echo "    $(FLOWCTL)"
 
 
 # -----------------------------------------------------

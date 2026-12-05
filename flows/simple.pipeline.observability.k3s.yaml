@@ -2,7 +2,7 @@ name: simple-pipeline-job-observability-k3s
 execution:
   mode: EXECUTION_MODE_JOB
 kubernetes:
-  image: ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu24.04
+  image: ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04
   image_pull_policy: IMAGE_PULL_POLICY_ALWAYS
 queues:
   - name: q1

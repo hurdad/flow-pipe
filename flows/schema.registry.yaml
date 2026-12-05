@@ -6,7 +6,7 @@ queues:
       format: IN_MEMORY_SCHEMA_FORMAT_JSON
       schema_id: trade
       version: 2
-      registry_url: http://schema-registry:8080
+      registry_url: http://flow-pipe-api.flow-pipe.svc:8080
 
   - name: normalized_trades
     capacity: 256
@@ -14,7 +14,7 @@ queues:
       format: IN_MEMORY_SCHEMA_FORMAT_JSON
       schema_id: trade_normalized
       version: 1
-      registry_url: http://schema-registry:8080
+      registry_url: http://flow-pipe-api.flow-pipe.svc:8080
 
 stages:
   - name: source

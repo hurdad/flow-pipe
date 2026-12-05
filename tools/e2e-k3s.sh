@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# -E: the ERR trap below also fires inside functions.
+set -Eeuo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_NAMESPACE="${IMAGE_NAMESPACE:-ghcr.io/${USER:-local}}"
 IMAGE_TAG="${IMAGE_TAG:-local-$(date +%s)}"
 NAMESPACE="${NAMESPACE:-flow-pipe}"
-K3S_IMAGE="${K3S_IMAGE:-rancher/k3s:v1.28.8-k3s1}"
+# Multi-arch index digest; keep in sync with tools/k3s-compose.yaml.
+K3S_IMAGE="${K3S_IMAGE:-rancher/k3s:v1.28.8-k3s1@sha256:c54d8a5404c212ff8782b074f62b8d8af74b8d4d8937141cc816702b89b3156b}"
 KEEP_CLUSTER="${KEEP_CLUSTER:-}"
 K3S_KUBECONFIG_DIR="${K3S_KUBECONFIG_DIR:-${REPO_ROOT}/.k3s-kubeconfig}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-flow-pipe}"
@@ -118,7 +120,35 @@ cleanup_port_forward() {
   fi
 }
 
-trap "cleanup_port_forward; cleanup_cluster" EXIT
+# On failure, print cluster state and then the failing command last, so the
+# tail of the output (published as a CI annotation) says what broke.
+dump_diagnostics() {
+  [[ -n "${KUBECONFIG:-}" ]] || return 0
+  echo "===== diagnostics: pods ====="
+  kubectl get pods -n "${NAMESPACE}" -o wide 2>&1 || true
+  echo "===== diagnostics: recent events ====="
+  kubectl get events -n "${NAMESPACE}" --sort-by=.lastTimestamp 2>&1 | tail -n 15 || true
+  local component
+  for component in etcd controller api; do
+    echo "===== diagnostics: ${component} logs ====="
+    kubectl logs -n "${NAMESPACE}" -l "app=flow-pipe-${component}" --tail=15 --all-containers 2>&1 || true
+  done
+}
+
+FAILED_CMD=""
+FAILED_LINE=""
+trap 'FAILED_CMD="${BASH_COMMAND}"; FAILED_LINE="${LINENO}"' ERR
+
+on_exit() {
+  local rc=$?
+  if (( rc != 0 )); then
+    dump_diagnostics
+    echo "[ERROR] e2e-k3s.sh failed (exit ${rc}) at line ${FAILED_LINE:-?}: ${FAILED_CMD:-?}" >&2
+  fi
+  cleanup_port_forward
+  cleanup_cluster
+}
+trap on_exit EXIT
 
 require_command kubectl
 require_command helm
@@ -222,11 +252,13 @@ info "Installing Helm chart"
 helm upgrade --install flow-pipe "${REPO_ROOT}/deploy/helm/flow-pipe" \
   --namespace "${NAMESPACE}" \
   --create-namespace \
+  --set namespace.create=false \
   --set controller.image.repository="${IMAGE_NAMESPACE}/flow-pipe-controller" \
   --set-string controller.image.tag="${IMAGE_TAG}" \
   --set api.image.repository="${IMAGE_NAMESPACE}/flow-pipe-api" \
   --set-string api.image.tag="${IMAGE_TAG}" \
   --set-string controller.runtimePolicy.allowedImagePrefixes="${IMAGE_NAMESPACE}/" \
+  --set-string controller.runtimePolicy.defaultImage="${IMAGE_NAMESPACE}/flow-pipe-runtime:${IMAGE_TAG}" \
   --set observability.enabled="${OBSERVABILITY_ENABLED}" \
   --set api.auth.enabled=true \
   --set api.auth.createSecret=true \
@@ -356,11 +388,13 @@ stages:
     input_queue: q2
 FLOW
 
+# No kubernetes.image: runs the controller's default runtime image
+# (controller.runtimePolicy.defaultImage above), like flows/noop.yaml does
+# in the quickstart.
 cat >"${FLOW_TMP_DIR}/schema-job.yaml" <<FLOW
 name: schema-pipeline-job
 execution:
   mode: EXECUTION_MODE_JOB
-${FLOW_KUBERNETES_CONFIG}
 queues:
   - name: q1
     capacity: 256
@@ -449,7 +483,8 @@ wait_for_runtime() {
   local name="$1"
   local kind="$2"
   local timeout_seconds=300
-  local start_time=$(date +%s)
+  local start_time
+  start_time=$(date +%s)
 
   while true; do
     if kubectl get "${kind}" -n "${NAMESPACE}" "${name}" >/dev/null 2>&1; then

@@ -15,39 +15,41 @@ There is **no code** in this directory.
 
 ### Local binary
 
-From the project root (after running `make configure` and `make runtime`):
+From the project root (after `make configure`, `make runtime` and installing
+the plugins with `sudo cmake --install cmake-build`):
 
 ```bash
-./cmake-build/runtime/flow_runtime flows/noop.yaml
+/opt/flow-pipe/bin/flow_runtime flows/noop.yaml
 ```
 
-The runtime loads stage plugins from `/opt/flow-pipe/plugins` by default. Ensure the built plugins are installed there (for local builds, `make install` places them under the chosen prefix).
+The runtime loads stage plugins from `FLOW_PIPE_PLUGIN_PATH` (default
+`/opt/flow-pipe/plugins`). With another install prefix
+(`make install PREFIX=<dir>`), set `FLOW_PIPE_PLUGIN_PATH=<dir>/plugins`.
 
 ### Docker runtime image
 
-Prebuilt runtime images live in [`runtime/docker`](../runtime/docker/README.md) and expose `flow_runtime` as the container entrypoint. To run a flow without installing the binary locally:
+Prebuilt runtime images live in [`runtime/docker`](../runtime/docker/README.md) and expose `flow_runtime` as the container entrypoint. Tags are `<branch>-ubuntu26.04` (e.g. `main-ubuntu26.04`) and, for releases, `X.Y.Z-ubuntu26.04`; there is no `latest`. To run a flow without installing the binary locally:
 
 ```bash
-# Pull or build the runtime image first (all images share the same tag)
-TAG=main-ubuntu24.04
-IMAGE=ghcr.io/hurdad/flow-pipe-runtime:${TAG}
+IMAGE=ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04
 
-docker run --rm \
-  # Mount sample flows
-  -v "$(pwd)/flows:/flows" \
-  ${IMAGE} /flows/noop.yaml
+# Mount the sample flows read-only
+docker run --rm -v "$(pwd)/flows:/flows:ro" "${IMAGE}" /flows/noop.yaml
 ```
 
-The runtime image bundles the built-in stage plugins under `/opt/flow-pipe/plugins`. To use custom plugins, mount an additional directory and point the runtime at it by rebuilding with a different install prefix or by replacing the mounted `/opt/flow-pipe/plugins` path:
+The runtime image bundles the built-in stage plugins under `/opt/flow-pipe/plugins` and only loads plugins from that directory (`FLOWPIPE_ALLOW_ABSOLUTE_PLUGIN_PATHS=0`). To use custom plugins, mount a directory and point `FLOW_PIPE_PLUGIN_PATH` at it (it then replaces the built-in plugins, so include any you still need), or build an image `FROM` the `flow-pipe-base` image that adds them to `/opt/flow-pipe/plugins`:
 
 ```bash
 docker run --rm \
-  # Flow definitions
-  -v "$(pwd)/flows:/flows" \
-  # Custom plugins
-  -v "$(pwd)/my-plugins:/opt/flow-pipe/plugins" \
-  ${IMAGE} /flows/simple_pipeline.yaml
+  -v "$(pwd)/flows:/flows:ro" \
+  -v "$(pwd)/my-plugins:/plugins:ro" \
+  -e FLOW_PIPE_PLUGIN_PATH=/plugins \
+  "${IMAGE}" /flows/simple.pipeline.yaml
 ```
+
+### On Kubernetes
+
+Submit through the API (see [docs/quickstart.md](../docs/quickstart.md)). Flows without `kubernetes.image` (`noop.yaml`, `simple.pipeline.yaml`, ...) run the controller's default runtime image (Helm `controller.runtimePolicy.defaultImage`); the `*.k3s.yaml` variants pin `ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04` explicitly.
 
 ---
 
@@ -132,7 +134,7 @@ Optional fields:
 | `simple.pipeline.yaml` | Source → transform → sink |
 | `simple.pipeline.observability.k3s.yaml` | Job-mode simple pipeline for k3s with observability enabled |
 | `fanout.yaml` | Competing-consumer/load-balanced topology (not broadcast fan-out) |
-| `schema.registry.yaml` | Source → transform → sink with schema registry references |
+| `schema.registry.yaml` | Source → transform → sink with queue schema references (schemas live in the Flow API's registry) |
 
 ---
 
@@ -156,7 +158,7 @@ If you see:
 dlopen failed: libstage_xxx.so: cannot open shared object file
 ```
 
-Ensure the plugin exists in `/opt/flow-pipe/plugins` (or your custom install prefix) and has the correct name.
+Ensure the plugin exists in `FLOW_PIPE_PLUGIN_PATH` (default `/opt/flow-pipe/plugins`) and has the correct name. In the runtime image absolute `plugin` paths are refused (`FLOWPIPE_ALLOW_ABSOLUTE_PLUGIN_PATHS=0`).
 
 ### Invalid wiring
 

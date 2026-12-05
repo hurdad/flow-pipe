@@ -34,8 +34,8 @@ A pipe can:
 - **Queue** – Bounded in-memory channel between stages
 - **Runtime** – Stateless C++ process that executes a flow
 - **Controller** – Kubernetes reconciler that deploys flows
-- **Flow API** – Control-plane API for managing flow specs
-- **Schema Registry Service** – Versioned store for queue schemas used by flows
+- **Flow API** – Control-plane API (gRPC + REST) for managing versioned flow specs
+- **Schema Registry** – Versioned queue schemas, served by the Flow API
 
 ---
 
@@ -46,19 +46,27 @@ flow-pipe supports two execution modes:
 | Mode | Kubernetes Resource | Behavior |
 |----|----------------------|---------|
 | Streaming | Deployment (default) or DaemonSet | Long-running, continuously processing |
-| Job | Job | Run once, drain, and exit |
+| Job | Job (or CronJob) | Run once, drain, and exit |
 
 The pipeline definition is identical in both cases; only the lifecycle differs.
 
+Delivery is **at most once**: queues are in memory, a stopping runtime drains
+in-flight data for up to `FLOWPIPE_DRAIN_TIMEOUT_MS` (default 10s) and
+anything still in flight after that, or on a crash, is lost. See
+[Delivery semantics](docs/concepts.md#delivery-semantics).
+
 ---
 
-## Schema Registry Service
+## Schema Registry
 
-flow-pipe ships with a schema registry service to manage versioned queue schemas.
-Queue specs can reference schemas via `QueueSchema.schema_id` and
-`QueueSchema.version` (omit/zero to use the active version). The service exposes
-REST endpoints such as `POST /v1/schemas`, `GET /v1/schemas/{schema_id}/versions/{version}`,
-and `GET /v1/schemas/{schema_id}/versions` for managing schema payloads.
+The Flow API also serves a schema registry for versioned queue schemas (same
+pods, ports and etcd; there is no separate registry service). Each
+`CreateSchema` adds an immutable version; REST endpoints include
+`POST /v1/schemas`, `GET /v1/schemas/{schema_id}/versions/{version}` and
+`GET /v1/schemas/{schema_id}/versions`. Queue specs reference a schema via
+`QueueSchema.schema_id` and `QueueSchema.version`; the runtime tags and checks
+payloads by `schema_id` but does not fetch schema bodies (see
+[Core Concepts](docs/concepts.md#schema-registry)).
 
 ---
 
@@ -109,10 +117,10 @@ User / CI / Git
       |
       v
 +-------------------------------+
-| Flow API + Schema Registry    |  (Go Deployments + Services)
+| Flow API (+ schema registry)  |  (Go Deployment + Service)
 | - etcd-backed storage         |
 | - validate flow spec          |
-| - version schemas             |
+| - version flows and schemas   |
 +-------------------------------+
       |
       v
@@ -129,10 +137,9 @@ Flow spec (stored in etcd via Flow API)
 Kubernetes API Server
       |
       v
-Kubernetes Resources
-  - Deployment / DaemonSet / Job (runtime pods)
-  - ConfigMaps (flow specs + schemas)
-  - Services (API + registry)
+Kubernetes Resources (per flow)
+  - Deployment / DaemonSet / Job / CronJob (runtime pods)
+  - ConfigMap (rendered flow spec)
       |
       v
 Runtime Pods (C++ data plane)
@@ -141,6 +148,11 @@ Runtime Pods (C++ data plane)
 ```
 
 The runtime is **Kubernetes-agnostic**; Kubernetes provides lifecycle, scheduling, and configuration.
+
+Trust model: holders of an API key can run arbitrary images and plugins in
+the runtime namespace (within `controller.runtimePolicy`), so treat them as
+operators of that namespace; stage plugins run in-process and are fully
+trusted. Details in [docs/deployment.md](docs/deployment.md#trust-model).
 
 ---
 
@@ -207,12 +219,12 @@ make runtime
 # Build Go components individually
 make api
 make controller
-make cli
+make cli        # writes cmake-build/bin/flowctl
 ```
 
 `make all` runs `git submodule update --init --recursive` for you. If you want to build the runtime with OpenTelemetry enabled, install the system `opentelemetry-cpp-dev` package and configure CMake manually with `-DFLOWPIPE_ENABLE_OTEL=ON` (see `runtime/README.md` for details).
 
-CMake defaults to installing the runtime under `/opt/flow-pipe` inside the Docker images. Use `make install` (after `make configure`) to install locally with your chosen prefix.
+The runtime builds as C++20. `make configure` sets the install prefix to `/opt/flow-pipe` (as in the Docker images), where the runtime looks for stage plugins by default; `make install PREFIX=<dir>` installs elsewhere (then set `FLOW_PIPE_PLUGIN_PATH=<dir>/plugins`). See [docs/quickstart.md](docs/quickstart.md).
 
 ---
 

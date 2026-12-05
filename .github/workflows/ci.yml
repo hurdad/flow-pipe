@@ -18,8 +18,9 @@ concurrency:
 permissions:
   contents: read
 
-# The ubuntu:26.04 containers have dash as /bin/sh; the steps use bash-only
-# syntax (arrays, mapfile, pipefail).
+# The ubuntu:26.04 containers (pinned to the multi-arch index digest, the same
+# one runtime/docker/Dockerfile and codeql.yml use; bump them together) have
+# dash as /bin/sh; the steps use bash-only syntax (arrays, mapfile, pipefail).
 defaults:
   run:
     shell: bash
@@ -38,7 +39,7 @@ jobs:
     name: clang-format
     runs-on: ubuntu-latest
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     steps:
       - name: Install clang-format
         run: |
@@ -56,7 +57,7 @@ jobs:
     name: clang-tidy
     runs-on: ubuntu-latest
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     steps:
       - name: Bootstrap
         run: |
@@ -98,7 +99,7 @@ jobs:
     name: Build, unit tests and coverage
     runs-on: ubuntu-latest
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     steps:
       - name: Bootstrap
         run: |
@@ -188,7 +189,7 @@ jobs:
             # in stage_runner and the queues stays covered here.
             exclude_tests: "RejectsConfigurationAndDestroysInstance|^RuntimeTest\\.|^ObservabilityInitTest\\.|^ProtobufConfigParserTest\\.|ConvertedFlowParsesIntoFlowSpec"
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
       # seccomp=unconfined: TSan re-execs itself with ASLR disabled when the
       # kernel's mmap randomisation is wider than its shadow layout allows,
       # and Docker's default profile refuses that personality() call.

@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# One run per ref at a time; a newer push waits rather than cancelling a
+# half-pushed image or manifest.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAMESPACE: hurdad
@@ -105,13 +111,17 @@ jobs:
 
   # ------------------------------------------------------------
   # 3. Build & push runtime image (root of tree) per-arch
+  #    Every pushed image gets BuildKit SBOM + max provenance
+  #    attestations and a signed GitHub build-provenance attestation.
   # ------------------------------------------------------------
   runtime-amd64:
     needs: [meta, tests]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +136,31 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      # Scan before pushing: load the image into the local Docker daemon and
+      # fail on HIGH/CRITICAL vulnerabilities that have a fix. Trivy runs from
+      # its image pinned by digest rather than through trivy-action, whose
+      # tags were hijacked in 2026. The base image is this image under
+      # another name; the push below reuses this build from the builder's
+      # cache.
+      - name: Build for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: runtime/docker/Dockerfile
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          tags: scan/flow-pipe-runtime:ci
+
+      - name: Scan for vulnerabilities (Trivy)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --format table scan/flow-pipe-runtime:ci
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -135,13 +169,23 @@ jobs:
           platforms: linux/amd64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime:${{ needs.meta.outputs.tag }}-amd64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   runtime-arm64:
     needs: [meta, tests]
     runs-on: [self-hosted, linux, arm64]
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,7 +200,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -165,13 +210,23 @@ jobs:
           platforms: linux/arm64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime:${{ needs.meta.outputs.tag }}-arm64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   runtime-manifest:
     needs: [meta, runtime-amd64, runtime-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -183,11 +238,25 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Create multi-arch manifest
+        id: manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          docker buildx imagetools create \
-            -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime:${{ needs.meta.outputs.tag }} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime:${{ needs.meta.outputs.tag }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime:${{ needs.meta.outputs.tag }}-arm64
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+            "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          test -n "$digest" && test "$digest" != null
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # The per-arch images carry their own attestations; this one covers
+      # the multi-arch index that clients pull by tag.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-runtime
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
 
   # ------------------------------------------------------------
   # 4. Build & push base image (depends on runtime) per-arch
@@ -197,7 +266,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -212,7 +283,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -221,13 +293,23 @@ jobs:
           platforms: linux/amd64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base:${{ needs.meta.outputs.tag }}-amd64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   base-arm64:
     needs: [meta, runtime-manifest]
     runs-on: [self-hosted, linux, arm64]
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -242,7 +324,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -251,13 +334,23 @@ jobs:
           platforms: linux/arm64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base:${{ needs.meta.outputs.tag }}-arm64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   base-manifest:
     needs: [meta, base-amd64, base-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -269,11 +362,25 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Create multi-arch manifest
+        id: manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          docker buildx imagetools create \
-            -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base:${{ needs.meta.outputs.tag }} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base:${{ needs.meta.outputs.tag }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base:${{ needs.meta.outputs.tag }}-arm64
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+            "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          test -n "$digest" && test "$digest" != null
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # The per-arch images carry their own attestations; this one covers
+      # the multi-arch index that clients pull by tag.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-base
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
 
   # ------------------------------------------------------------
   # 5. Build & push dev (SDK) image (depends on base) per-arch
@@ -283,7 +390,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,7 +407,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -307,13 +417,23 @@ jobs:
           platforms: linux/amd64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev:${{ needs.meta.outputs.tag }}-amd64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   dev-arm64:
     needs: [meta, base-manifest]
     runs-on: [self-hosted, linux, arm64]
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -328,7 +448,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: runtime/docker/Dockerfile
@@ -337,13 +458,23 @@ jobs:
           platforms: linux/arm64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev:${{ needs.meta.outputs.tag }}-arm64
+          sbom: true
+          provenance: mode=max
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   dev-manifest:
     needs: [meta, dev-amd64, dev-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write   # push to GHCR
+      packages: write      # push to GHCR
+      id-token: write      # OIDC token for the provenance attestation
+      attestations: write  # store the attestation
 
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -355,8 +486,22 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Create multi-arch manifest
+        id: manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
-          docker buildx imagetools create \
-            -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev:${{ needs.meta.outputs.tag }} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev:${{ needs.meta.outputs.tag }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev:${{ needs.meta.outputs.tag }}-arm64
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+            "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          digest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          test -n "$digest" && test "$digest" != null
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # The per-arch images carry their own attestations; this one covers
+      # the multi-arch index that clients pull by tag.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/flow-pipe-dev
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true

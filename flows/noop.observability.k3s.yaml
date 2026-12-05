@@ -2,7 +2,7 @@ name: noop-observability-k3s
 execution:
   mode: EXECUTION_MODE_STREAMING
 kubernetes:
-  image: ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu24.04
+  image: ghcr.io/hurdad/flow-pipe-runtime:main-ubuntu26.04
   image_pull_policy: IMAGE_PULL_POLICY_ALWAYS
   restart_policy: RESTART_POLICY_ALWAYS
 kubernetes_options:
