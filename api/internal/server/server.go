@@ -21,6 +21,8 @@ func New(cfg config.Config, store store.Store) (*Server, error) {
 
 	httpSrv, err := NewHTTPServer(cfg)
 	if err != nil {
+		// Release the gRPC listener opened above; Run will never serve it.
+		_ = grpcSrv.lis.Close()
 		return nil, fmt.Errorf("http server: %w", err)
 	}
 

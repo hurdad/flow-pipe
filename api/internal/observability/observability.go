@@ -76,8 +76,13 @@ func Setup(ctx context.Context, cfg config.Config) (func(context.Context) error,
 			semconv.ServiceName(cfg.ServiceName),
 		),
 	)
+	// resource.New always returns a usable resource holding every attribute
+	// that could be detected; the error only reports detectors that failed.
+	// Some fail in normal deployments (e.g. WithProcess when the container
+	// runs as a UID with no passwd entry, as on OpenShift), and that must not
+	// stop the service from starting.
 	if err != nil {
-		return nil, Logger{}, fmt.Errorf("resource: %w", err)
+		lg.Warn(ctx, "some telemetry resource attributes could not be detected", slog.Any("error", err))
 	}
 
 	traceExporter, err := otlptracegrpc.New(ctx,

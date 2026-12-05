@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"strings"
@@ -68,7 +69,7 @@ func apiKeyUnaryInterceptor(cfg config.Config) grpc.UnaryServerInterceptor {
 		if token == "" {
 			return nil, status.Error(codes.Unauthenticated, "missing api key")
 		}
-		if token != cfg.APIKey {
+		if !apiKeyMatches(token, cfg.APIKey) {
 			return nil, status.Error(codes.Unauthenticated, "invalid api key")
 		}
 		return handler(ctx, req)
@@ -82,7 +83,7 @@ func apiKeyHTTPMiddleware(cfg config.Config, next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := firstBearerToken([]string{r.Header.Get("Authorization")})
-		if token == "" || token != cfg.APIKey {
+		if token == "" || !apiKeyMatches(token, cfg.APIKey) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -110,4 +111,10 @@ func parseBearerToken(value string) string {
 	}
 	token := strings.TrimSpace(value[len(bearerPrefix):])
 	return token
+}
+
+// apiKeyMatches compares in constant time so response timing does not reveal
+// how much of a guessed key is correct.
+func apiKeyMatches(token, key string) bool {
+	return subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1
 }

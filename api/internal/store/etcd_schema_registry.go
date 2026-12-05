@@ -226,6 +226,8 @@ func (s *EtcdStore) DeleteSchema(
 		return fmt.Errorf("schema id is required")
 	}
 
-	_, err := s.cli.Delete(ctx, schemaPrefix(schemaID), clientv3.WithPrefix())
+	// Trailing slash: without it the prefix delete would also remove every
+	// schema whose id starts with this one ("orders" -> "orders-v2").
+	_, err := s.cli.Delete(ctx, schemaPrefix(schemaID)+"/", clientv3.WithPrefix())
 	return err
 }

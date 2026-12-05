@@ -56,23 +56,25 @@ func NewGRPCServer(cfg config.Config, store store.Store) (*GRPCServer, error) {
 
 	tracer := observability.Tracer("flow-api/grpc")
 
-	lis, err := net.Listen("tcp", cfg.GRPCAddr)
-	if err != nil {
-		return nil, fmt.Errorf("listen %s: %w", cfg.GRPCAddr, err)
-	}
-
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(
 			apiKeyUnaryInterceptor(cfg),
 			unaryTracingInterceptor(tracer, requestCount, latency),
 		),
 	}
+	// Load TLS material before opening the listener, so a bad cert does not
+	// leave the port bound.
 	if cfg.GRPCTLSEnabled {
 		creds, err := credentials.NewServerTLSFromFile(cfg.GRPCTLSCertFile, cfg.GRPCTLSKeyFile)
 		if err != nil {
 			return nil, fmt.Errorf("grpc tls config: %w", err)
 		}
 		serverOpts = append(serverOpts, grpc.Creds(creds))
+	}
+
+	lis, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", cfg.GRPCAddr, err)
 	}
 	grpcServer := grpc.NewServer(serverOpts...)
 	flowServer := service.NewFlowServer(store)

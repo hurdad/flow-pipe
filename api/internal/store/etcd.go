@@ -274,7 +274,9 @@ func (s *EtcdStore) DeleteFlow(
 	name string,
 ) error {
 
-	_, err := s.cli.Delete(ctx, flowPrefix(name), clientv3.WithPrefix())
+	// Trailing slash: without it the prefix delete would also remove every
+	// flow whose name starts with this one ("orders" -> "orders-archive").
+	_, err := s.cli.Delete(ctx, flowPrefix(name)+"/", clientv3.WithPrefix())
 	return err
 }
 
