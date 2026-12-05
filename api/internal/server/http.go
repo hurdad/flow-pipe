@@ -92,6 +92,10 @@ func NewHTTPServer(cfg config.Config) (*HTTPServer, error) {
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
 		Handler: httpMiddleware(handler, tracer, requestCount, latency),
+		// Bound slow or idle clients (Slowloris): header reads and keep-alive
+		// idling. No Read/WriteTimeout, which would cap legitimate bodies.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	return &HTTPServer{
@@ -111,7 +115,17 @@ func (h *HTTPServer) Run() error {
 }
 
 func (h *HTTPServer) Shutdown() {
-	_ = h.server.Shutdown(context.Background())
+	h.shutdown(shutdownTimeout)
+}
+
+// shutdown drains in-flight requests for up to timeout, then force-closes the
+// remaining connections.
+func (h *HTTPServer) shutdown(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := h.server.Shutdown(ctx); err != nil {
+		_ = h.server.Close()
+	}
 }
 
 func httpMiddleware(next http.Handler, tracer trace.Tracer, counter metric.Int64Counter, latency metric.Float64Histogram) http.Handler {

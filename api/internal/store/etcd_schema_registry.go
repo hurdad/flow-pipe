@@ -57,6 +57,9 @@ func (s *EtcdStore) CreateSchema(
 	if schema.SchemaID == "" {
 		return nil, fmt.Errorf("schema id is required")
 	}
+	if err := checkKeySegment("schema", schema.SchemaID); err != nil {
+		return nil, err
+	}
 	if schema.Format == flowpipev1.InMemorySchemaFormat_IN_MEMORY_SCHEMA_FORMAT_UNSPECIFIED {
 		return nil, fmt.Errorf("schema format is required")
 	}
@@ -131,7 +134,7 @@ func (s *EtcdStore) createSchemaVersion(
 		return nil, err
 	}
 	if !res.Succeeded {
-		return nil, fmt.Errorf("schema %q modified concurrently", schemaID)
+		return nil, fmt.Errorf("schema %q %w", schemaID, ErrConflict)
 	}
 
 	return schema, nil
@@ -149,6 +152,9 @@ func (s *EtcdStore) GetSchema(
 	if schemaID == "" {
 		return nil, fmt.Errorf("schema id is required")
 	}
+	if err := checkKeySegment("schema", schemaID); err != nil {
+		return nil, err
+	}
 
 	if version == 0 {
 		activeResp, err := s.cli.Get(ctx, schemaActiveKey(schemaID))
@@ -156,7 +162,7 @@ func (s *EtcdStore) GetSchema(
 			return nil, err
 		}
 		if len(activeResp.Kvs) == 0 {
-			return nil, fmt.Errorf("schema %q not found", schemaID)
+			return nil, fmt.Errorf("schema %q %w", schemaID, ErrNotFound)
 		}
 		activeVersion, err := strconv.ParseUint(string(activeResp.Kvs[0].Value), 10, 64)
 		if err != nil {
@@ -170,7 +176,7 @@ func (s *EtcdStore) GetSchema(
 		return nil, err
 	}
 	if len(resp.Kvs) == 0 {
-		return nil, fmt.Errorf("schema %q version %d not found", schemaID, version)
+		return nil, fmt.Errorf("schema %q version %d %w", schemaID, version, ErrNotFound)
 	}
 
 	var schema model.SchemaDefinition
@@ -191,6 +197,9 @@ func (s *EtcdStore) ListSchemaVersions(
 ) ([]*model.SchemaDefinition, error) {
 	if schemaID == "" {
 		return nil, fmt.Errorf("schema id is required")
+	}
+	if err := checkKeySegment("schema", schemaID); err != nil {
+		return nil, err
 	}
 
 	resp, err := s.cli.Get(ctx, schemaVersionsPrefix(schemaID), clientv3.WithPrefix())
@@ -224,6 +233,11 @@ func (s *EtcdStore) DeleteSchema(
 ) error {
 	if schemaID == "" {
 		return fmt.Errorf("schema id is required")
+	}
+	// "." / ".." would resolve to (a parent of) schemaRootPrefix and the
+	// prefix delete below would wipe every schema (and flow).
+	if err := checkKeySegment("schema", schemaID); err != nil {
+		return err
 	}
 
 	// Trailing slash: without it the prefix delete would also remove every

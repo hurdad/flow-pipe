@@ -257,6 +257,11 @@ func doHTTP(t *testing.T, client *http.Client, method, url, token, body string) 
 	return resp.StatusCode, string(data)
 }
 
+// flowJSON is a minimal FlowSpec that passes server-side validation.
+func flowJSON(name string) string {
+	return `{"name":"` + name + `","stages":[{"name":"s","type":"noop","threads":1}]}`
+}
+
 // ------------------------------------------------------------------
 // End-to-end: gateway + gRPC + auth
 // ------------------------------------------------------------------
@@ -283,7 +288,7 @@ func TestServerEndToEndWithAuth(t *testing.T) {
 	}
 
 	// Gateway -> gRPC -> service -> store.
-	code, body := doHTTP(t, client, http.MethodPost, base+"/v1/flows", "secret", `{"name":"orders"}`)
+	code, body := doHTTP(t, client, http.MethodPost, base+"/v1/flows", "secret", flowJSON("orders"))
 	if code != http.StatusOK {
 		t.Fatalf("create: got %d %s", code, body)
 	}
@@ -306,9 +311,30 @@ func TestServerEndToEndWithAuth(t *testing.T) {
 		t.Fatalf("create schema: %d %s", code, body)
 	}
 
-	// A store error surfaces as a 5xx through the gateway.
+	// A plain store error surfaces as a 5xx through the gateway.
 	if code, _ := doHTTP(t, client, http.MethodGet, base+"/v1/flows/missing", "secret", ""); code < 500 {
 		t.Fatalf("missing flow: got %d, want 5xx", code)
+	}
+	// Request validation surfaces as 400, before reaching the store.
+	if code, body := doHTTP(t, client, http.MethodPost, base+"/v1/flows", "secret", `{"name":"orders"}`); code != http.StatusBadRequest {
+		t.Fatalf("spec without stages: got %d %s, want 400", code, body)
+	}
+	if code, body := doHTTP(t, client, http.MethodDelete, base+"/v1/flows/..", "secret", ""); code < 400 || code >= 500 {
+		// The gateway may resolve ".." itself and miss the route (404/405)
+		// rather than reach the service (400); either way it is a 4xx.
+		t.Fatalf("delete ..: got %d %s, want 4xx", code, body)
+	}
+	if code, body := doHTTP(t, client, http.MethodDelete, base+"/v1/flows/Bad_Name", "secret", ""); code != http.StatusBadRequest {
+		t.Fatalf("delete invalid name: got %d %s, want 400", code, body)
+	}
+	if code, body := doHTTP(t, client, http.MethodGet, base+"/v1/schemas/missing/versions/1", "secret", ""); code != http.StatusNotFound {
+		t.Fatalf("missing schema: got %d %s, want 404", code, body)
+	}
+	st.mu.Lock()
+	nflows := len(st.flows)
+	st.mu.Unlock()
+	if nflows != 1 {
+		t.Fatalf("invalid requests changed the store: %d flows", nflows)
 	}
 
 	// gRPC auth directly.
@@ -357,7 +383,7 @@ func TestServerEndToEndWithTLS(t *testing.T) {
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
 	}
-	code, body := doHTTP(t, client, http.MethodPost, "https://"+cfg.HTTPAddr+"/v1/flows", "", `{"name":"tls-flow"}`)
+	code, body := doHTTP(t, client, http.MethodPost, "https://"+cfg.HTTPAddr+"/v1/flows", "", flowJSON("tls-flow"))
 	if code != http.StatusOK || !strings.Contains(body, "tls-flow") {
 		t.Fatalf("create over TLS: %d %s", code, body)
 	}

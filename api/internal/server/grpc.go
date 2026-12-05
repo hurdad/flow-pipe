@@ -61,6 +61,7 @@ func NewGRPCServer(cfg config.Config, store store.Store) (*GRPCServer, error) {
 			apiKeyUnaryInterceptor(cfg),
 			unaryTracingInterceptor(tracer, requestCount, latency),
 		),
+		grpc.ChainStreamInterceptor(apiKeyStreamInterceptor(cfg)),
 	}
 	// Load TLS material before opening the listener, so a bad cert does not
 	// leave the port bound.
@@ -95,8 +96,28 @@ func (g *GRPCServer) Run() error {
 	return g.server.Serve(g.lis)
 }
 
+// shutdownTimeout bounds graceful shutdown of both servers; connections still
+// open after it are closed forcibly.
+const shutdownTimeout = 10 * time.Second
+
 func (g *GRPCServer) Shutdown() {
-	g.server.GracefulStop()
+	g.shutdown(shutdownTimeout)
+}
+
+// shutdown drains in-flight RPCs for up to timeout, then force-closes: a
+// client holding a stream open must not block process exit forever.
+func (g *GRPCServer) shutdown(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		g.server.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		g.server.Stop()
+		<-done
+	}
 }
 
 func unaryTracingInterceptor(tracer trace.Tracer, counter metric.Int64Counter, latency metric.Float64Histogram) grpc.UnaryServerInterceptor {

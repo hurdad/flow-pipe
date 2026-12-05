@@ -195,7 +195,9 @@ func TestFlowCorruptData(t *testing.T) {
 		t.Fatal("expected unmarshal error for garbled status")
 	}
 
-	// ListFlows skips flows it cannot load rather than failing.
+	// ListFlows skips flows whose active pointer is unusable rather than
+	// failing. It no longer decodes specs, so "garbled" (valid pointer,
+	// undecodable spec and status) is listed, with no status.
 	if _, err := st.CreateFlow(ctx, spec("good")); err != nil {
 		t.Fatalf("CreateFlow good: %v", err)
 	}
@@ -203,8 +205,8 @@ func TestFlowCorruptData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}
-	if len(flows) != 1 || flows[0].Name != "good" {
-		t.Fatalf("expected only the loadable flow, got %v", flows)
+	if len(flows) != 2 || flows[0].Name != "garbled" || flows[0].Status != nil || flows[1].Name != "good" {
+		t.Fatalf("expected garbled and good, got %v", flows)
 	}
 }
 

@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+// warnOut receives client-side warnings (a variable so tests can capture it).
+var warnOut io.Writer = os.Stderr
 
 func dialAPI(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 	if addr == "" {
@@ -38,6 +43,11 @@ func dialAPI(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 	}
 
 	if strings.TrimSpace(apiKey) != "" {
+		if !grpcTLSEnabled {
+			// The key is sent in clear text; allowed (e.g. port-forward to a
+			// local cluster) but worth flagging.
+			fmt.Fprintln(warnOut, "warning: sending API key over an unencrypted connection; enable TLS (--grpc-tls-enabled) to protect it")
+		}
 		opts = append(opts, grpc.WithPerRPCCredentials(apiKeyCredentials{
 			token:                    formatBearerToken(apiKey),
 			requireTransportSecurity: grpcTLSEnabled,

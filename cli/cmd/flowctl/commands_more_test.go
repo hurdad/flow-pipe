@@ -179,6 +179,38 @@ func TestSubmitCommand(t *testing.T) {
 	}
 }
 
+// Sending an API key without TLS works but warns on stderr; no key, no warning.
+func TestPlaintextAPIKeyWarning(t *testing.T) {
+	resetGlobals(t)
+	var buf bytes.Buffer
+	oldWarn := warnOut
+	warnOut = &buf
+	t.Cleanup(func() { warnOut = oldWarn })
+
+	addr := startFakeAPI(t, &fakeAPI{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := dialAPI(ctx, addr)
+	if err != nil {
+		t.Fatalf("dial without key: %v", err)
+	}
+	_ = conn.Close()
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected warning without a key: %q", buf.String())
+	}
+
+	apiKey = "secret"
+	conn, err = dialAPI(ctx, addr)
+	if err != nil {
+		t.Fatalf("dial with key: %v", err)
+	}
+	_ = conn.Close()
+	if !strings.Contains(buf.String(), "unencrypted") {
+		t.Fatalf("expected plaintext warning, got %q", buf.String())
+	}
+}
+
 func TestSubmitCommandErrors(t *testing.T) {
 	resetGlobals(t)
 	submitTimeout = 2 * time.Second

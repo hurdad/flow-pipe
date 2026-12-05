@@ -17,8 +17,8 @@ func Validate(spec *flowpipev1.FlowSpec) error {
 	// Flow-level validation
 	// --------------------------------------------------
 
-	if spec.Name == "" {
-		return &Error{"name", "flow name is required"}
+	if err := FlowName(spec.Name); err != nil {
+		return err
 	}
 
 	if len(spec.Stages) == 0 {

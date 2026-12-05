@@ -56,6 +56,19 @@ func ensureGRPCServerTLSConfigured(cfg config.Config) error {
 	return nil
 }
 
+// checkAPIKey enforces the bearer API key carried in gRPC metadata.
+func checkAPIKey(ctx context.Context, key string) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	token := firstBearerToken(md.Get("authorization"))
+	if token == "" {
+		return status.Error(codes.Unauthenticated, "missing api key")
+	}
+	if !apiKeyMatches(token, key) {
+		return status.Error(codes.Unauthenticated, "invalid api key")
+	}
+	return nil
+}
+
 func apiKeyUnaryInterceptor(cfg config.Config) grpc.UnaryServerInterceptor {
 	if !cfg.AuthEnabled {
 		return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
@@ -64,15 +77,24 @@ func apiKeyUnaryInterceptor(cfg config.Config) grpc.UnaryServerInterceptor {
 	}
 
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		md, _ := metadata.FromIncomingContext(ctx)
-		token := firstBearerToken(md.Get("authorization"))
-		if token == "" {
-			return nil, status.Error(codes.Unauthenticated, "missing api key")
-		}
-		if !apiKeyMatches(token, cfg.APIKey) {
-			return nil, status.Error(codes.Unauthenticated, "invalid api key")
+		if err := checkAPIKey(ctx, cfg.APIKey); err != nil {
+			return nil, err
 		}
 		return handler(ctx, req)
+	}
+}
+
+// apiKeyStreamInterceptor applies the same API-key check to streaming RPCs.
+// The flow and schema services are unary-only, but server reflection is a
+// bidi stream: without this, reflection was reachable without a key.
+func apiKeyStreamInterceptor(cfg config.Config) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if cfg.AuthEnabled {
+			if err := checkAPIKey(ss.Context(), cfg.APIKey); err != nil {
+				return err
+			}
+		}
+		return handler(srv, ss)
 	}
 }
 
