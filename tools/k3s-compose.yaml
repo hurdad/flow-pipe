@@ -2,7 +2,7 @@ services:
   k3s:
     # Tag + multi-arch index digest; tools/e2e-k3s.sh passes the same
     # default as K3S_IMAGE.
-    image: ${K3S_IMAGE:-rancher/k3s:v1.28.8-k3s1@sha256:c54d8a5404c212ff8782b074f62b8d8af74b8d4d8937141cc816702b89b3156b}
+    image: ${K3S_IMAGE:-rancher/k3s:v1.37.3-k3s1@sha256:80bfd663457d6bab8f12c97a6023bd681ceca2a3e9de8279e995665a33a2b956}
     privileged: true
     command:
       - server
